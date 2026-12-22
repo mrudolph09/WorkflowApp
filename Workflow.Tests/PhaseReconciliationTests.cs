@@ -505,11 +505,10 @@ public sealed class PhaseReconciliationTests : IDisposable
     }
 
     /// <summary>
-    /// Phase 3 leaves no artefact of its own. It is promoted under the same AllContentChanged rule
-    /// its live watcher applies: spec AND plan both rewritten after the review.
+    /// Rewriting both documents is intermediate work, never evidence of resolver completion.
     /// </summary>
     [Fact]
-    public void Reconcile_SpecAndPlanRewrittenAfterReview_PromotesResolveReview()
+    public void Reconcile_SpecAndPlanRewrittenAfterReview_DoesNotPromoteResolveReview()
     {
         // Arrange
         WriteAt(_paths.ReviewAbsolute, "Review", 30);
@@ -522,10 +521,47 @@ public sealed class PhaseReconciliationTests : IDisposable
         var changed = PhaseReconciliation.Reconcile(_paths, state);
 
         // Assert
-        Assert.True(changed);
-        Assert.Equal(PhaseStatus.Completed, StatusOf(state, WorkflowPhase.ResolveReview));
-        Assert.Equal(Minute(41), state.Phases[(int)WorkflowPhase.ResolveReview].CompletedUtc);
-        Assert.Equal(WorkflowPhase.Implementation, PhaseReconciliation.FirstIncomplete(state));
+        Assert.False(changed);
+        Assert.Equal(PhaseStatus.Active, StatusOf(state, WorkflowPhase.ResolveReview));
+        Assert.Equal(WorkflowPhase.ResolveReview, PhaseReconciliation.FirstIncomplete(state));
+    }
+
+    [Theory]
+    [InlineData(31, "Completed", true)]
+    [InlineData(40, "Completed", true)]
+    [InlineData(30, "Completed", false)]
+    [InlineData(29, "Completed", false)]
+    [InlineData(40, "", false)]
+    [InlineData(40, null, false)]
+    public void Reconcile_ResolutionReportMustBeNonemptyAndFresh(int minute, string? content, bool expected)
+    {
+        WriteAt(_paths.SpecAbsolute, "Spec", 10);
+        WriteAt(_paths.PlanAbsolute, "Plan", 11);
+        WriteAt(_paths.ReviewAbsolute, "Review", 30);
+        WriteSimplifierReport();
+        if (content is not null)
+        {
+            WriteAt(Path.Combine(_paths.TaskDirectory, $"{_paths.TaskName}-review-resolution.md"), content, minute);
+        }
+
+        var state = JournalOf(PhaseStatus.Completed, PhaseStatus.Completed, PhaseStatus.Completed, PhaseStatus.Active, PhaseStatus.Pending);
+        Assert.Equal(expected, PhaseReconciliation.Reconcile(_paths, state));
+        Assert.Equal(expected ? PhaseStatus.Completed : PhaseStatus.Active, StatusOf(state, WorkflowPhase.ResolveReview));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Reconcile_ResolutionReportBeforeReviewOrOnlyTemporary_DoesNotPromote(bool temporary)
+    {
+        WriteAt(_paths.SpecAbsolute, "Spec", 10);
+        WriteAt(_paths.PlanAbsolute, "Plan", 11);
+        WriteAt(_paths.ReviewAbsolute, "Review", 40);
+        WriteSimplifierReport();
+        WriteAt(_paths.ReviewResolutionAbsolute + (temporary ? ".tmp" : ""), "Completed", temporary ? 50 : 35);
+        var state = JournalOf(PhaseStatus.Completed, PhaseStatus.Completed, PhaseStatus.Completed, PhaseStatus.Active, PhaseStatus.Pending);
+        Assert.False(PhaseReconciliation.Reconcile(_paths, state));
+        Assert.Equal(WorkflowPhase.ResolveReview, PhaseReconciliation.FirstIncomplete(state));
     }
 
     [Fact]
@@ -1118,5 +1154,260 @@ public sealed class PhaseReconciliationTests : IDisposable
         Assert.Equal(PhaseStatus.Pending, StatusOf(state, WorkflowPhase.ResolveReview));
         Assert.Equal(PhaseStatus.Pending, StatusOf(state, WorkflowPhase.Implementation));
         Assert.Equal(WorkflowPhase.Simplifier, PhaseReconciliation.FirstIncomplete(state));
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Challenge mode (WF_CHALLENGE spec 7.2, 8 and 9.2). The journal holds the seven phases of the
+    // challenge pipeline in pipeline order; every challenge phase is proven by its own report.
+    // -----------------------------------------------------------------------------------------
+
+    /// <summary>A Completed outcome whose completion time is <see cref="Minute"/>(<paramref name="minute"/>).</summary>
+    private static (PhaseStatus Status, int Minute) Done(int minute) => (PhaseStatus.Completed, minute);
+
+    /// <summary>A Pending outcome; its minute is ignored.</summary>
+    private static (PhaseStatus Status, int Minute) Open() => (PhaseStatus.Pending, 0);
+
+    /// <summary>
+    /// A Challenge-mode journal with one outcome per phase of <c>PhasePipeline.For(ReviewMode.Challenge)</c>,
+    /// in that order, and no artefact written.
+    /// </summary>
+    private static TaskState ChallengeJournalOf(params (PhaseStatus Status, int Minute)[] outcomes)
+    {
+        var pipeline = PhasePipeline.For(ReviewMode.Challenge);
+        Assert.Equal(pipeline.Count, outcomes.Length);
+
+        var phases = new Collection<TaskPhaseState>();
+        for (var i = 0; i < pipeline.Count; i++)
+        {
+            var (status, minute) = outcomes[i];
+            phases.Add(new TaskPhaseState(pipeline[i], status, status == PhaseStatus.Completed ? Minute(minute) : null));
+        }
+
+        return new TaskState
+        {
+            TaskDescription = "Beschreibung",
+            CreatedUtc = Minute(0),
+            UpdatedUtc = Minute(0),
+            ReviewMode = ReviewMode.Challenge,
+            Phases = phases,
+        };
+    }
+
+    private static DateTimeOffset? CompletedUtcOf(TaskState state, WorkflowPhase phase) =>
+        state.Phases.Single(entry => entry.Phase == phase).CompletedUtc;
+
+    /// <summary>Spec and plan at 5 and 6, then one report per challenge step, each before its journal stamp.</summary>
+    private void WriteChallengeReportsUpToResolution()
+    {
+        WriteAt(_paths.SpecAbsolute, "Spezifikation", 5);
+        WriteAt(_paths.PlanAbsolute, "Plan", 6);
+        WriteAt(_paths.ReconstructionAbsolute, "Rekonstruktion", 15);
+        WriteAt(_paths.AttackAbsolute, "Angriff", 25);
+        WriteAt(_paths.RefutationAbsolute, "Widerlegung", 35);
+        WriteAt(_paths.ResolutionAbsolute, "Resolvement", 45);
+    }
+
+    [Fact]
+    public void Reconcile_Challenge_CompletedAttackWithoutItsReport_DemotesAttackAndEveryLaterPhase()
+    {
+        // Arrange - every report except the attack's is on disk, the later ones included.
+        WriteChallengeReportsUpToResolution();
+        WriteAt(_paths.SimplifiedAbsolute, "Vereinfacht", 55);
+        File.Delete(_paths.AttackAbsolute);
+        var state = ChallengeJournalOf(Done(10), Done(20), Done(30), Done(40), Done(50), Done(60), Open());
+
+        // Act
+        var changed = PhaseReconciliation.Reconcile(_paths, state);
+
+        // Assert
+        Assert.True(changed);
+        Assert.Equal(PhaseStatus.Completed, StatusOf(state, WorkflowPhase.Specification));
+        Assert.Equal(PhaseStatus.Completed, StatusOf(state, WorkflowPhase.Reconstruction));
+        Assert.Equal(PhaseStatus.Pending, StatusOf(state, WorkflowPhase.Attack));
+        Assert.Equal(PhaseStatus.Pending, StatusOf(state, WorkflowPhase.Refutation));
+        Assert.Equal(PhaseStatus.Pending, StatusOf(state, WorkflowPhase.ChallengeResolution));
+        Assert.Equal(PhaseStatus.Pending, StatusOf(state, WorkflowPhase.ChallengeSimplifier));
+        Assert.Equal(PhaseStatus.Pending, StatusOf(state, WorkflowPhase.Implementation));
+        Assert.Equal(WorkflowPhase.Attack, PhaseReconciliation.FirstIncomplete(state));
+    }
+
+    [Fact]
+    public void Reconcile_Challenge_ReportsNewerThanEachPredecessor_PromotesUpToTheFirstMissingReport()
+    {
+        // Arrange
+        WriteAt(_paths.SpecAbsolute, "Spezifikation", 10);
+        WriteAt(_paths.PlanAbsolute, "Plan", 10);
+        WriteAt(_paths.ReconstructionAbsolute, "Rekonstruktion", 20);
+        WriteAt(_paths.AttackAbsolute, "Angriff", 30);
+        var state = ChallengeJournalOf(Open(), Open(), Open(), Open(), Open(), Open(), Open());
+
+        // Act
+        var changed = PhaseReconciliation.Reconcile(_paths, state);
+
+        // Assert - each promoted step carries its report's disk time.
+        Assert.True(changed);
+        Assert.Equal(PhaseStatus.Completed, StatusOf(state, WorkflowPhase.Specification));
+        Assert.Equal(Minute(10), CompletedUtcOf(state, WorkflowPhase.Specification));
+        Assert.Equal(PhaseStatus.Completed, StatusOf(state, WorkflowPhase.Reconstruction));
+        Assert.Equal(Minute(20), CompletedUtcOf(state, WorkflowPhase.Reconstruction));
+        Assert.Equal(PhaseStatus.Completed, StatusOf(state, WorkflowPhase.Attack));
+        Assert.Equal(Minute(30), CompletedUtcOf(state, WorkflowPhase.Attack));
+        Assert.Equal(PhaseStatus.Pending, StatusOf(state, WorkflowPhase.Refutation));
+        Assert.Equal(PhaseStatus.Pending, StatusOf(state, WorkflowPhase.ChallengeResolution));
+        Assert.Equal(PhaseStatus.Pending, StatusOf(state, WorkflowPhase.ChallengeSimplifier));
+        Assert.Equal(PhaseStatus.Pending, StatusOf(state, WorkflowPhase.Implementation));
+        Assert.Equal(WorkflowPhase.Refutation, PhaseReconciliation.FirstIncomplete(state));
+    }
+
+    [Fact]
+    public void Reconcile_Challenge_StaleLaterReport_IsNotPromoted()
+    {
+        // Arrange - the attack report predates the reconstruction's completion: an earlier cycle's.
+        WriteAt(_paths.SpecAbsolute, "Spezifikation", 5);
+        WriteAt(_paths.PlanAbsolute, "Plan", 6);
+        WriteAt(_paths.ReconstructionAbsolute, "Rekonstruktion", 35);
+        WriteAt(_paths.AttackAbsolute, "Angriff", 30);
+        var state = ChallengeJournalOf(Done(10), Done(40), Open(), Open(), Open(), Open(), Open());
+
+        // Act
+        var changed = PhaseReconciliation.Reconcile(_paths, state);
+
+        // Assert
+        Assert.False(changed);
+        Assert.Equal(PhaseStatus.Completed, StatusOf(state, WorkflowPhase.Reconstruction));
+        Assert.Equal(PhaseStatus.Pending, StatusOf(state, WorkflowPhase.Attack));
+        Assert.Null(CompletedUtcOf(state, WorkflowPhase.Attack));
+        Assert.Equal(WorkflowPhase.Attack, PhaseReconciliation.FirstIncomplete(state));
+    }
+
+    [Fact]
+    public void Reconcile_Challenge_ResolutionNeedsItsOwnReport_NotARewrittenSpecAndPlan()
+    {
+        // Arrange - spec and plan rewritten after the refutation, a leftover review from an earlier
+        // Review-mode cycle on disk, but no resolution report: Review umsetzen's rule must not apply.
+        WriteAt(_paths.ReconstructionAbsolute, "Rekonstruktion", 15);
+        WriteAt(_paths.AttackAbsolute, "Angriff", 25);
+        WriteAt(_paths.RefutationAbsolute, "Widerlegung", 35);
+        WriteAt(_paths.ReviewAbsolute, "Review", 36);
+        WriteAt(_paths.SpecAbsolute, "Spezifikation", 50);
+        WriteAt(_paths.PlanAbsolute, "Plan", 51);
+        var state = ChallengeJournalOf(Done(10), Done(20), Done(30), Done(40), Open(), Open(), Open());
+
+        // Act
+        var changed = PhaseReconciliation.Reconcile(_paths, state);
+
+        // Assert
+        Assert.False(changed);
+        Assert.Equal(PhaseStatus.Completed, StatusOf(state, WorkflowPhase.Refutation));
+        Assert.Equal(PhaseStatus.Pending, StatusOf(state, WorkflowPhase.ChallengeResolution));
+        Assert.Null(CompletedUtcOf(state, WorkflowPhase.ChallengeResolution));
+        Assert.Equal(WorkflowPhase.ChallengeResolution, PhaseReconciliation.FirstIncomplete(state));
+    }
+
+    [Fact]
+    public void Reconcile_Challenge_SimplifiedReportAfterResolution_PromotesChallengeSimplifier()
+    {
+        // Arrange
+        WriteChallengeReportsUpToResolution();
+        WriteAt(_paths.SimplifiedAbsolute, "Vereinfacht", 55);
+        var state = ChallengeJournalOf(Done(10), Done(20), Done(30), Done(40), Done(50), Open(), Open());
+
+        // Act
+        var changed = PhaseReconciliation.Reconcile(_paths, state);
+
+        // Assert
+        Assert.True(changed);
+        Assert.Equal(PhaseStatus.Completed, StatusOf(state, WorkflowPhase.ChallengeSimplifier));
+        Assert.Equal(Minute(55), CompletedUtcOf(state, WorkflowPhase.ChallengeSimplifier));
+        Assert.Equal(PhaseStatus.Pending, StatusOf(state, WorkflowPhase.Implementation));
+        Assert.Equal(WorkflowPhase.Implementation, PhaseReconciliation.FirstIncomplete(state));
+    }
+
+    [Fact]
+    public void Reconcile_Challenge_MissingSimplifiedReport_IsNeverPassedAsSkipped()
+    {
+        // Arrange - every step before the simplifier is done, so a shortcut keyed on "a review
+        // behind it is done" would fire if it reached this phase.
+        WriteChallengeReportsUpToResolution();
+        WriteAt(_paths.ReviewAbsolute, "Review", 52);
+        var state = ChallengeJournalOf(Done(10), Done(20), Done(30), Done(40), Done(50), Open(), Open());
+
+        // Act
+        var changed = PhaseReconciliation.Reconcile(_paths, state);
+
+        // Assert
+        Assert.False(changed);
+        Assert.Equal(PhaseStatus.Pending, StatusOf(state, WorkflowPhase.ChallengeSimplifier));
+        Assert.Null(CompletedUtcOf(state, WorkflowPhase.ChallengeSimplifier));
+        Assert.Equal(PhaseStatus.Pending, StatusOf(state, WorkflowPhase.Implementation));
+        Assert.Equal(WorkflowPhase.ChallengeSimplifier, PhaseReconciliation.FirstIncomplete(state));
+    }
+
+    [Fact]
+    public void FirstIncomplete_Challenge_WalksTheChallengePipeline()
+    {
+        // Arrange
+        var state = ChallengeJournalOf(Done(10), Open(), Open(), Open(), Open(), Open(), Open());
+
+        // Act
+        var first = PhaseReconciliation.FirstIncomplete(state);
+
+        // Assert
+        Assert.Equal(WorkflowPhase.Reconstruction, first);
+    }
+
+    /// <summary>
+    /// The D11 fixture: the journal was reset at Attack after the reports of Attack and every later
+    /// step were deleted. Spec, plan and the reconstruction report are on disk at or before 10, so
+    /// the retained phases are backed and only the rule under test decides.
+    /// </summary>
+    private TaskState ResetAtAttackJournal()
+    {
+        WriteAt(_paths.SpecAbsolute, "Spezifikation", 9);
+        WriteAt(_paths.PlanAbsolute, "Plan", 10);
+        WriteAt(_paths.ReconstructionAbsolute, "Rekonstruktion", 10);
+        return ChallengeJournalOf(Done(10), Done(10), Open(), Open(), Open(), Open(), Open());
+    }
+
+    [Fact]
+    public void Reconcile_Challenge_ResetAtAttackWithoutReport_ResumesAtAttack()
+    {
+        // Arrange
+        var state = ResetAtAttackJournal();
+
+        // Act
+        var changed = PhaseReconciliation.Reconcile(_paths, state);
+
+        // Assert
+        Assert.False(changed);
+        Assert.Equal(PhaseStatus.Completed, StatusOf(state, WorkflowPhase.Specification));
+        Assert.Equal(PhaseStatus.Completed, StatusOf(state, WorkflowPhase.Reconstruction));
+        Assert.Equal(PhaseStatus.Pending, StatusOf(state, WorkflowPhase.Attack));
+        Assert.Equal(PhaseStatus.Pending, StatusOf(state, WorkflowPhase.Refutation));
+        Assert.Equal(PhaseStatus.Pending, StatusOf(state, WorkflowPhase.ChallengeResolution));
+        Assert.Equal(PhaseStatus.Pending, StatusOf(state, WorkflowPhase.ChallengeSimplifier));
+        Assert.Equal(PhaseStatus.Pending, StatusOf(state, WorkflowPhase.Implementation));
+        Assert.Equal(WorkflowPhase.Attack, PhaseReconciliation.FirstIncomplete(state));
+    }
+
+    [Fact]
+    public void Reconcile_Challenge_FreshAttackReportAfterReset_PromotesAttack()
+    {
+        // Arrange - the agent finished the attack, then the application died before it recorded it.
+        var state = ResetAtAttackJournal();
+        WriteAt(_paths.AttackAbsolute, "Angriff", 25);
+
+        // Act
+        var changed = PhaseReconciliation.Reconcile(_paths, state);
+
+        // Assert
+        Assert.True(changed);
+        Assert.Equal(PhaseStatus.Completed, StatusOf(state, WorkflowPhase.Attack));
+        Assert.Equal(Minute(25), CompletedUtcOf(state, WorkflowPhase.Attack));
+        Assert.Equal(PhaseStatus.Pending, StatusOf(state, WorkflowPhase.Refutation));
+        Assert.Equal(PhaseStatus.Pending, StatusOf(state, WorkflowPhase.ChallengeResolution));
+        Assert.Equal(PhaseStatus.Pending, StatusOf(state, WorkflowPhase.ChallengeSimplifier));
+        Assert.Equal(PhaseStatus.Pending, StatusOf(state, WorkflowPhase.Implementation));
+        Assert.Equal(WorkflowPhase.Refutation, PhaseReconciliation.FirstIncomplete(state));
     }
 }

@@ -333,6 +333,7 @@ public sealed partial class MainWindowViewModel : ObservableObject
             paths.SpecAbsolute,
             paths.PlanAbsolute,
             paths.ReviewAbsolute,
+            paths.ReviewResolutionAbsolute,
             paths.DoneAbsolute,
             paths.StateAbsolute,
         ];

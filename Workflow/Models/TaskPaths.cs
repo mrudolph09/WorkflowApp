@@ -23,15 +23,25 @@ public sealed class TaskPaths
         SpecAbsolute = Path.Combine(TaskDirectory, $"{TaskName}_spec.md");
         PlanAbsolute = Path.Combine(TaskDirectory, $"{TaskName}_plan.md");
         ReviewAbsolute = Path.Combine(TaskDirectory, $"{TaskName}-review.md");
+        ReviewResolutionAbsolute = Path.Combine(TaskDirectory, $"{TaskName}-review-resolution.md");
         SimplifiedAbsolute = Path.Combine(TaskDirectory, $"{TaskName}-simplified.md");
         DoneAbsolute = Path.Combine(TaskDirectory, $"{TaskName}-done.md");
         StateAbsolute = Path.Combine(TaskDirectory, ".workflow-state.json");
+        ReconstructionAbsolute = Path.Combine(TaskDirectory, $"{TaskName}-challenge-1-reconstruction.md");
+        AttackAbsolute = Path.Combine(TaskDirectory, $"{TaskName}-challenge-2-attack.md");
+        RefutationAbsolute = Path.Combine(TaskDirectory, $"{TaskName}-challenge-3-refutation.md");
+        ResolutionAbsolute = Path.Combine(TaskDirectory, $"{TaskName}-challenge-4-resolution.md");
 
         SpecRelative = $"./{TaskName}/{TaskName}_spec.md";
         PlanRelative = $"./{TaskName}/{TaskName}_plan.md";
         ReviewRelative = $"./{TaskName}/{TaskName}-review.md";
+        ReviewResolutionRelative = $"./{TaskName}/{TaskName}-review-resolution.md";
         SimplifiedRelative = $"./{TaskName}/{TaskName}-simplified.md";
         DoneRelative = $"./{TaskName}/{TaskName}-done.md";
+        ReconstructionRelative = $"./{TaskName}/{TaskName}-challenge-1-reconstruction.md";
+        AttackRelative = $"./{TaskName}/{TaskName}-challenge-2-attack.md";
+        RefutationRelative = $"./{TaskName}/{TaskName}-challenge-3-refutation.md";
+        ResolutionRelative = $"./{TaskName}/{TaskName}-challenge-4-resolution.md";
     }
 
     /// <summary>
@@ -120,6 +130,12 @@ public sealed class TaskPaths
     /// <summary>Absolute path of the review artefact.</summary>
     public string ReviewAbsolute { get; }
 
+    /// <summary>Absolute path of the report published after all review resolutions are saved.</summary>
+    public string ReviewResolutionAbsolute { get; }
+
+    /// <summary>Value substituted for the {review_resolution_path} token.</summary>
+    public string ReviewResolutionRelative { get; }
+
     /// <summary>Value substituted for the {spec_path} token.</summary>
     public string SpecRelative { get; }
 
@@ -137,6 +153,30 @@ public sealed class TaskPaths
 
     /// <summary>Value substituted for the {simplified_path} token.</summary>
     public string SimplifiedRelative { get; }
+
+    /// <summary>Absolute path of the report of Challenge step 1 (Rekonstruktion).</summary>
+    public string ReconstructionAbsolute { get; }
+
+    /// <summary>Value substituted for the {reconstruction_path} token.</summary>
+    public string ReconstructionRelative { get; }
+
+    /// <summary>Absolute path of the report of Challenge step 2 (Angriff).</summary>
+    public string AttackAbsolute { get; }
+
+    /// <summary>Value substituted for the {attack_path} token.</summary>
+    public string AttackRelative { get; }
+
+    /// <summary>Absolute path of the report of Challenge step 3 (Widerlegung).</summary>
+    public string RefutationAbsolute { get; }
+
+    /// <summary>Value substituted for the {refutation_path} token.</summary>
+    public string RefutationRelative { get; }
+
+    /// <summary>Absolute path of the report of Challenge step 4 (Resolvement).</summary>
+    public string ResolutionAbsolute { get; }
+
+    /// <summary>Value substituted for the {resolution_path} token.</summary>
+    public string ResolutionRelative { get; }
 
     /// <summary>Absolute path of the implementation phase's completion marker written by the CLI.</summary>
     /// <remarks>

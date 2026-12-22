@@ -8,6 +8,16 @@ public class TaskPathsTests
     // TrimEnd(Path.DirectorySeparatorChar) yields "C:", which Windows reads as the DRIVE-RELATIVE
     // current directory, so Path.Combine("C:", "my-task") is "C:my-task" - a different folder.
     [Fact]
+    public void ReviewResolution_HasADistinctCanonicalPathAndPromptToken()
+    {
+        var paths = new TaskPaths(@"C:\work", " alpha ");
+        Assert.Equal(@"C:\work\alpha\alpha-review-resolution.md", paths.ReviewResolutionAbsolute);
+        Assert.Equal("./alpha/alpha-review-resolution.md", paths.ReviewResolutionRelative);
+        Assert.Equal(paths.ReviewResolutionRelative, Workflow.Services.PromptVariables.For(paths, "task")["review_resolution_path"]);
+        Assert.Contains("review_resolution_path", Workflow.Services.PromptVariables.KnownNames);
+    }
+
+    [Fact]
     public void TaskDirectory_PreservesADriveRoot()
     {
         var paths = new TaskPaths(@"C:\", "my-task");
@@ -52,6 +62,35 @@ public class TaskPathsTests
         Assert.Equal("./my-task/my-task_spec.md", paths.SpecRelative);
         Assert.Equal("./my-task/my-task_plan.md", paths.PlanRelative);
         Assert.Equal("./my-task/my-task-review.md", paths.ReviewRelative);
+    }
+
+    [Fact]
+    public void ChallengeReportPaths_FollowTheNumberedChallengePattern()
+    {
+        // Arrange
+        var paths = new TaskPaths(@"C:\w", "T");
+
+        // Act
+        var absolute = new[] { paths.ReconstructionAbsolute, paths.AttackAbsolute, paths.RefutationAbsolute, paths.ResolutionAbsolute };
+        var relative = new[] { paths.ReconstructionRelative, paths.AttackRelative, paths.RefutationRelative, paths.ResolutionRelative };
+
+        // Assert
+        Assert.Equal(
+            [
+                @"C:\w\T\T-challenge-1-reconstruction.md",
+                @"C:\w\T\T-challenge-2-attack.md",
+                @"C:\w\T\T-challenge-3-refutation.md",
+                @"C:\w\T\T-challenge-4-resolution.md",
+            ],
+            absolute);
+        Assert.Equal(
+            [
+                "./T/T-challenge-1-reconstruction.md",
+                "./T/T-challenge-2-attack.md",
+                "./T/T-challenge-3-refutation.md",
+                "./T/T-challenge-4-resolution.md",
+            ],
+            relative);
     }
 
     [Fact]

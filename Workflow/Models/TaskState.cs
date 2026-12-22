@@ -69,6 +69,19 @@ public sealed class TaskState
     /// </remarks>
     public bool ImplementationCompletedManually { get; set; }
 
-    /// <summary>Every phase, always in <see cref="PhaseCatalog"/> order.</summary>
+    /// <summary>
+    /// The task's review mode: the classic Review pipeline or the Challenge pipeline. Selects which
+    /// phases <see cref="Phases"/> holds.
+    /// </summary>
+    /// <remarks>
+    /// Additive with a safe default: a journal written before this field existed reads as
+    /// <see cref="ReviewMode.Review"/>, so an old task keeps its five phases and its behaviour.
+    /// </remarks>
+    public ReviewMode ReviewMode { get; set; }
+
+    /// <summary>
+    /// Exactly the phases of <c>PhasePipeline.For(ReviewMode)</c>, in that order. Look an entry up by
+    /// its phase, never by <c>(int)phase</c>.
+    /// </summary>
     public Collection<TaskPhaseState> Phases { get; set; } = [];
 }

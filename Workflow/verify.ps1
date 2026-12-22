@@ -4,7 +4,7 @@
     Acceptance gate for the Workflow application.
 .DESCRIPTION
     Automates criteria A1-A6, V1-V4 and the subtask checks V4a/V4b of the specification. Manual
-    steps V5-V40 are listed at the end and are not automated: they need a human watching a live
+    steps V5-V41 are listed at the end and are not automated: they need a human watching a live
     terminal.
 
     This script requires PowerShell 7 (pwsh), not Windows PowerShell 5.1 (powershell).
@@ -58,29 +58,34 @@ Assert-True (-not ($buildLog | Select-String -Pattern ': warning ' -Quiet)) 'bui
 
 Write-Host 'V2  Tests'
 $testArguments = @('test', $solution, '-c', $Configuration, '--nologo')
+# WF_CHALLENGE spec 9.4: DesktopUi tests show a real window, so V2 never runs them; a Workflow
+# desktop job does. The exclusion is unconditional and always reported.
+$testFilters = @('Category!=DesktopUi')
+Write-Skip 'DesktopUi tests (ReviewModeSwitchDesktopTests) excluded from V2' `
+    'run them on the interactive desktop as a Workflow desktop job: dotnet test Workflow.Tests --no-build --filter Category=DesktopUi'
 if ($SkipConPtyTests) {
     # Exactly the two tests that need a live pseudo-console, not the whole class: the other five
     # ConPtySessionTests pass headlessly and excluding them too would give up real coverage.
-    $testArguments += @(
-        '--filter',
-        'FullyQualifiedName!~ConPtySessionTests.Start_RunsACommandAndStreamsItsOutput&FullyQualifiedName!~ConPtySessionTests.Start_EmitsTheLauncherFrameBeforeAnyInput')
+    $testFilters += 'FullyQualifiedName!~ConPtySessionTests.Start_RunsACommandAndStreamsItsOutput&FullyQualifiedName!~ConPtySessionTests.Start_EmitsTheLauncherFrameBeforeAnyInput'
     Write-Skip 'ConPtySessionTests.Start_RunsACommandAndStreamsItsOutput and .Start_EmitsTheLauncherFrameBeforeAnyInput excluded from V2' `
         'run without -SkipConPtyTests on a machine with an attached console'
 }
+$testArguments += @('--filter', ($testFilters -join '&'))
 & dotnet @testArguments | Out-Host
 Assert-True ($LASTEXITCODE -eq 0) 'dotnet test exits 0'
 
 # Requirement 6.3/6.4: every shipped prompt is validated against ITS OWN token set, mirroring
 # PromptTemplateCatalog.AllowedTokens. A single flat list would accept {subtask} inside a phase
 # prompt and, before this catalog existed, rejected {tasktitel} in the two code-unreferenced
-# prompts. Keep the three layers and the eleven entries below in step with
+# prompts. Keep the four sets and the sixteen entries below in step with
 # Workflow\Services\PromptTemplateCatalog.cs and Workflow\Services\PromptTemplateService.cs; V4
 # now checks that agreement mechanically instead of trusting it.
 # Defined here rather than in V4 because V3 derives its prompt manifest from the same catalog.
 $promptDir = Join-Path $repo 'Workflow\Prompt'
-$baseTokens = @('taskbezeichnung', 'taskbeschreibung', 'AppDirectory', 'spec_path', 'plan_path', 'review_path', 'simplified_path', 'done_path')
+$baseTokens = @('taskbezeichnung', 'taskbeschreibung', 'AppDirectory', 'spec_path', 'plan_path', 'review_path', 'review_resolution_path', 'simplified_path', 'done_path')
 $creationTokens = $baseTokens + @('workflow_path', 'tasktitel', 'task_path', 'subtask_path')
 $runTokens = $creationTokens + @('subtask_title', 'subtask')
+$challengeTokens = $baseTokens + @('reconstruction_path', 'attack_path', 'refutation_path', 'resolution_path')
 
 $promptCatalog = [ordered] @{
     'initial_prompt.md'        = $baseTokens
@@ -94,6 +99,11 @@ $promptCatalog = [ordered] @{
     'run_subtask.md'           = $runTokens
     'create_decisions.md'      = $creationTokens
     'no_human.md'              = @()
+    'challenge_1_reconstruction.md' = $challengeTokens
+    'challenge_2_attack.md'         = $challengeTokens
+    'challenge_3_refutation.md'     = $challengeTokens
+    'challenge_4_resolution.md'     = $challengeTokens
+    'challenge_5_simplifier.md'     = $challengeTokens
 }
 
 Write-Host 'V3  Output directory manifest'
@@ -123,6 +133,8 @@ foreach ($name in $promptCatalog.Keys) {
 
 foreach ($file in Get-ChildItem -Path $promptDir -Filter '*.md' -Recurse -File) {
     $relative = $file.FullName.Substring($promptDir.Length).TrimStart('\', '/')
+    # Match the application and test content-copy exclusions.
+    if ($relative -like 'Challenge\*') { continue }
     $content = Get-Content -Raw -Path $file.FullName
     Assert-True ($content.Trim().Length -gt 0) "non-empty: $relative"
 
@@ -173,7 +185,7 @@ else {
 $substituted = [regex]::Matches($variableSource, '(?<!Groups)\["(?<t>[A-Za-z_][A-Za-z0-9_]*)"\]') |
     ForEach-Object { $_.Groups['t'].Value } |
     Sort-Object -Unique
-$tokenDrift = Compare-Object -ReferenceObject @($runTokens | Sort-Object -Unique) -DifferenceObject @($substituted)
+$tokenDrift = Compare-Object -ReferenceObject @(($runTokens + $challengeTokens) | Sort-Object -Unique) -DifferenceObject @($substituted)
 if ($tokenDrift) {
     $detail = ($tokenDrift | ForEach-Object { "$($_.SideIndicator) $($_.InputObject)" }) -join ', '
     Assert-True $false "token layers agree with the tokens PromptTemplateService substitutes ($detail)"
@@ -334,7 +346,7 @@ else {
     Write-Host 'All automated checks passed.' -ForegroundColor Green
 }
 Write-Host ''
-Write-Host 'Remaining manual steps (V5-V40) - see specification section 15.3 (V22: workflow_border\workflow_border_spec.md section 11.2; V23-V27: Workflow_LOAD_AND_PAUSE\Workflow_LOAD_AND_PAUSE_spec.md section 11.2; V24 and V28-V32: Workflow_LoadFix\Workflow_LoadFix_spec.md section 11.2; V33: Vereinfachen phase; V34: WF_REPAIR\WF_REPAIR_spec.md section 4.7; V35: WF_MESSAGE\WF_MESSAGE_spec.md section 9; V36: WF_TABZUVIEL\WF_TABZUVIEL_spec.md section 9; V37: WF_DESKTOPJOBBUTTON\WF_DESKTOPJOBBUTTON_spec.md section 4.8; V38: WF_QUEUE\WF_QUEUE_spec.md section 9; V39: WF_REVIEWENTER\WF_REVIEWENTER_spec.md section 9; V40: open gate items, see the step text):'
+Write-Host 'Remaining manual steps (V5-V41) - see specification section 15.3 (V22: workflow_border\workflow_border_spec.md section 11.2; V23-V27: Workflow_LOAD_AND_PAUSE\Workflow_LOAD_AND_PAUSE_spec.md section 11.2; V24 and V28-V32: Workflow_LoadFix\Workflow_LoadFix_spec.md section 11.2; V33: Vereinfachen phase; V34: WF_REPAIR\WF_REPAIR_spec.md section 4.7; V35: WF_MESSAGE\WF_MESSAGE_spec.md section 9; V36: WF_TABZUVIEL\WF_TABZUVIEL_spec.md section 9; V37: WF_DESKTOPJOBBUTTON\WF_DESKTOPJOBBUTTON_spec.md section 4.8; V38: WF_QUEUE\WF_QUEUE_spec.md section 9; V39: WF_REVIEWENTER\WF_REVIEWENTER_spec.md section 9; V40: open gate items, see the step text; V41: WF_SubtasksFix\WF_SubtasksFix_spec.md section 9):'
 Write-Host '  V5  Run the full five-phase pipeline against a scratch directory.'
 Write-Host '  V6  Kill claude.exe mid-Spezifikation; the app must stay responsive and must not advance.'
 Write-Host '  V7  Break the auto-answer pattern in %APPDATA%\Workflow\autoanswer.rules.json;'
@@ -448,4 +460,10 @@ Write-Host '      "Implementierung"; "Alles kopieren" puts the same text on the 
 Write-Host '      check mark after about 1.5 s. A click beside the popup closes it and the icon is unpressed again. With'
 Write-Host '      "- keine" as the only bullet there is no icon. A subtask task whose completed status.json carries'
 Write-Host '      "openGateItems" lists them under the subtask title; "openGateItems": 42 shows the read-error icon.'
+Write-Host '  V41 After delivery: open a subtask task that waited for "freigeben mit Play" (e.g. Statistik_Leaning) and'
+Write-Host '      press Continue - the first subtask session starts without any Play. Run a scratch subtask task from'
+Write-Host '      "Review umsetzen": decomposition, the decision pre-flight (ends when decisions.done appears) and the'
+Write-Host '      first subtask follow each other with nobody pressing Play; decisions.md from the decomposition is kept.'
+Write-Host '      No subtask may end failed with a failreason that only cites a missing decision or a legacy'
+Write-Host '      "policy: fail" entry.'
 exit 0

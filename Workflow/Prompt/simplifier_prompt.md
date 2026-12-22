@@ -11,8 +11,14 @@ not been reviewed yet. Reduce them to the smallest design that still fully solve
 Edit both files in place. Do not implement anything. Do not create or change any file other than
 the specification, the plan and the simplification report.
 
-you cannot do UI tests because on this machine works a human.
-be aware that other sessions could interfer database access.
+Autonomous run: this task runs to its end without a human. The human only evaluates the final result.
+- Never plan or write approvals, sign-offs, questions or human steps into the specification, the plan or any other artifact (for example "after the user approves", "present to the user", "the user decides", "acceptance by a human"). Nothing may wait for a person.
+- Where a decision is needed, take it yourself in the interest of the task goal, the specification and the environment, and record it in the specification's decisions section: decision, rationale with source, fallback rule.
+- Steps that need the interactive desktop (UI tests, starting a desktop application) are desktop jobs of the Workflow application; they run when the machine is idle. Plan them as desktop jobs, never as human steps.
+- Commits: only as far as the task description permits. If it says nothing, plan no commit; the human commits after evaluating the result.
+- Hard boundaries are not gates: no production deployment unless the task asks for it, the rules of the user's global CLAUDE.md (for example the database account rules), no secrets in files or output, nothing destructive outside the task's scope. A step that would cross one gets a permitted alternative or is recorded as failed with the reason.
+- Other sessions may access the same databases at the same time.
+
 you may not create another branch in git or svn
 
 ## Why this phase exists

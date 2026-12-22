@@ -394,9 +394,82 @@ public class TaskTabViewXamlTests
             Attribute(startImplementation, "Visibility"),
             "'Implementierung beginnen' Button.Visibility");
         Assert.Equal("True", Attribute(startImplementation, "ToolTipService.ShowOnDisabled"));
+        // WF_CHALLENGE spec 7.4: the tooltip is mode-neutral, it names no phase of either mode.
         Assert.Equal(
-            "Vereinfachen, Review und Review umsetzen überspringen und sofort mit der Implementierung beginnen. Eine laufende Phase wird abgebrochen. Mit Subtasks, wenn 'Subtasks' ausgewählt ist.",
+            "Alle Phasen zwischen Spezifikation und Implementierung überspringen und sofort mit der Implementierung beginnen. Eine laufende Phase wird abgebrochen. Mit Subtasks, wenn 'Subtasks' ausgewählt ist.",
             Attribute(startImplementation, "ToolTip"));
+    }
+
+    // --- Review | Challenge switch (WF_CHALLENGE spec section 7.4, decision D-018) -------------
+
+    private const string ReviewModeTooltip =
+        "Prüfmodus des Tasks. Review: Vereinfachen, Review, Review umsetzen. Challenge: Spezifikation in vier Schritten adversarial prüfen (Rekonstruktion, Angriff, Widerlegung, Resolvement), danach Vereinfachen - gedacht für mittlere und große Tasks. Umschaltbar, solange nach der Spezifikation noch keine Phase gelaufen ist.";
+
+    private static XElement ReviewModeSwitch(XDocument view) =>
+        Single(
+            view,
+            Presentation + "ToggleButton",
+            e => Attribute(e, "AutomationProperties.AutomationId") == "ReviewModeSwitch",
+            "'ReviewModeSwitch' ToggleButton");
+
+    [Fact]
+    public void ReviewModeSwitch_IsATwoWaySwitchBoundToIsChallengeMode()
+    {
+        // Arrange
+        var view = View();
+
+        // Act
+        var toggle = ReviewModeSwitch(view);
+
+        // Assert
+        Assert.Equal("{StaticResource MaterialDesignSwitchToggleButton}", Attribute(toggle, "Style"));
+        AssertBinding("{Binding IsChallengeMode, Mode=TwoWay}", Attribute(toggle, "IsChecked"), "ReviewModeSwitch.IsChecked");
+    }
+
+    // The switch style ignores Content, so the two captions are TextBlocks around it; the whole
+    // group carries the lock and the tooltip, which must still explain a locked switch.
+    [Fact]
+    public void ReviewModeSwitch_GroupIsLockedByIsReviewModeEditable_AndLabelled()
+    {
+        // Arrange
+        var view = View();
+        var toggle = ReviewModeSwitch(view);
+
+        // Act
+        var group = toggle.Parent;
+
+        // Assert
+        Assert.NotNull(group);
+        Assert.Equal(Presentation + "StackPanel", group.Name);
+        Assert.Equal("Horizontal", Attribute(group, "Orientation"));
+        AssertBinding("{Binding IsReviewModeEditable}", Attribute(group, "IsEnabled"), "review mode group IsEnabled");
+        Assert.Equal("True", Attribute(group, "ToolTipService.ShowOnDisabled"));
+        Assert.Equal(ReviewModeTooltip, Attribute(group, "ToolTip"));
+
+        var before = Assert.Single(toggle.ElementsBeforeSelf());
+        var after = Assert.Single(toggle.ElementsAfterSelf());
+        Assert.Equal(Presentation + "TextBlock", before.Name);
+        Assert.Equal("Review", Attribute(before, "Text"));
+        Assert.Equal(Presentation + "TextBlock", after.Name);
+        Assert.Equal("Challenge", Attribute(after, "Text"));
+    }
+
+    // D-018: the Pause/Play host keeps its place directly after the Subtasks CheckBox
+    // (ThePauseControls_SitDirectlyAfterTheSubtaskCheckBox), so the switch group follows that host.
+    [Fact]
+    public void ReviewModeSwitch_FollowsThePauseControls()
+    {
+        // Arrange
+        var view = View();
+        var pauseHost = PauseButton(view).Parent;
+        var group = ReviewModeSwitch(view).Parent;
+
+        // Act
+        var next = pauseHost!.ElementsAfterSelf().First(); // pauseHost: the Pause button always has a parent.
+
+        // Assert
+        Assert.NotNull(group);
+        Assert.Same(group, next);
     }
 
     // --- Desktop-Job jetzt starten (WF_DESKTOPJOBBUTTON spec section 4.7) ---

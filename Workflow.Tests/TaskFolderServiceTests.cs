@@ -236,6 +236,14 @@ public sealed class TaskFolderServiceTests : IDisposable
     }
 
     [Fact]
+    public void FindMissingPlanningArtefacts_ResolutionReportIsNotACandidate()
+    {
+        var paths = NewTask("alpha");
+        File.WriteAllText(Path.Combine(paths.TaskDirectory, "alpha-review-resolution.md"), "Completed");
+        Assert.Empty(_service.FindMissingPlanningArtefacts(paths));
+    }
+
+    [Fact]
     public void FindMissingPlanningArtefacts_NoCandidate_ListsNothing()
     {
         // Arrange - only canonical artefacts and a non-Markdown file: nothing could be adopted.

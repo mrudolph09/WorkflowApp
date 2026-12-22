@@ -23,7 +23,7 @@
   <ItemGroup>
     <!-- SDK-style WPF projects do not auto-include *.md or Assets/**, so without these items the
          prompt templates and terminal assets are missing from bin\ at runtime. -->
-    <Content Include="Prompt\**\*.md">
+    <Content Include="Prompt\**\*.md" Exclude="Prompt\Challenge\**\*.md">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>
     <Content Include="Assets\autoanswer.rules.json">

@@ -165,7 +165,7 @@ public sealed class TaskTabStartImplementationTests : IDisposable
     }
 
     /// <summary>
-    /// Journals the five statuses in catalogue order, writes the artefacts of every completed phase,
+    /// Journals the five statuses in Review pipeline order, writes the artefacts of every completed phase,
     /// and opens the task in the tab, as 'Task laden' does.
     /// </summary>
     private void Load(TaskTabViewModel vm, WorkflowPhase? resume, params PhaseStatus[] statuses)
@@ -174,10 +174,11 @@ public sealed class TaskTabStartImplementationTests : IDisposable
         Directory.CreateDirectory(paths.TaskDirectory);
 
         var state = new TaskState { TaskDescription = "d", UpdatedUtc = Stamp };
-        for (var i = 0; i < PhaseCatalog.All.Count; i++)
+        var pipeline = PhasePipeline.For(ReviewMode.Review);
+        for (var i = 0; i < pipeline.Count; i++)
         {
             state.Phases.Add(new TaskPhaseState(
-                PhaseCatalog.All[i].Phase,
+                pipeline[i],
                 statuses[i],
                 statuses[i] is PhaseStatus.Completed or PhaseStatus.Skipped ? Stamp : null));
         }
@@ -237,11 +238,11 @@ public sealed class TaskTabStartImplementationTests : IDisposable
             ImplementationCompletedManually = completedManually,
         };
 
-        foreach (var definition in PhaseCatalog.All)
+        foreach (var phase in PhasePipeline.For(ReviewMode.Review))
         {
             var skipped = reviewsSkipped
-                && definition.Phase is WorkflowPhase.Simplifier or WorkflowPhase.Review or WorkflowPhase.ResolveReview;
-            state.Phases.Add(new TaskPhaseState(definition.Phase, skipped ? PhaseStatus.Skipped : PhaseStatus.Completed, Stamp));
+                && phase is WorkflowPhase.Simplifier or WorkflowPhase.Review or WorkflowPhase.ResolveReview;
+            state.Phases.Add(new TaskPhaseState(phase, skipped ? PhaseStatus.Skipped : PhaseStatus.Completed, Stamp));
         }
 
         _store.Seed(paths, state);

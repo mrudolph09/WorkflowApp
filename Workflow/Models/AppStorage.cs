@@ -6,7 +6,7 @@ namespace Workflow.Models;
 
 /// <summary>
 /// Storage the application owns, outside every task and subtask folder: by default
-/// <c>%LOCALAPPDATA%\Workflow</c>. What lives here - decision approvals, authoritative desktop job
+/// <c>%LOCALAPPDATA%\Workflow</c>. What lives here - authoritative desktop job
 /// results - must never be producible by an agent session, which can write anywhere in the
 /// tracking repository but is never pointed here.
 /// </summary>

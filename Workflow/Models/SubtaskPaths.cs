@@ -39,6 +39,9 @@ public sealed class SubtaskPaths
 
         TaskDirectory = Path.Combine(WorkflowDirectory, TaskName);
         ResultAbsolute = Path.Combine(TaskDirectory, "result.json");
+        DecisionsFile = Path.Combine(TaskDirectory, "decisions.md");
+        DecisionsDoneFile = Path.Combine(TaskDirectory, "decisions.done");
+        DecisionsPendingFile = Path.Combine(TaskDirectory, "decisions.pending");
         SubtasksDirectory = Path.Combine(TaskDirectory, "subtasks");
         TemplateDirectory = Path.Combine(WorkflowDirectory, TemplateFolderName);
         SubtaskPathToken = SubtasksDirectory;
@@ -55,6 +58,20 @@ public sealed class SubtaskPaths
 
     /// <summary>Absolute path of the task-level ordered index, which doubles as the decomposition flag.</summary>
     public string ResultAbsolute { get; }
+
+    /// <summary>Absolute path of the task's decision log <c>decisions.md</c>; nobody approves it.</summary>
+    public string DecisionsFile { get; }
+
+    /// <summary>
+    /// Absolute path of the marker the decision pre-flight writes last; its existence ends the pre-flight session.
+    /// </summary>
+    public string DecisionsDoneFile { get; }
+
+    /// <summary>
+    /// Absolute path of the application-owned marker meaning "decision reconciliation outstanding". It is never
+    /// mentioned in a prompt; its existence makes the next run repeat an interrupted pre-flight.
+    /// </summary>
+    public string DecisionsPendingFile { get; }
 
     /// <summary>Absolute path of the folder holding one directory per subtask.</summary>
     public string SubtasksDirectory { get; }

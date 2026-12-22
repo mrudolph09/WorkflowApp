@@ -118,17 +118,17 @@
                             Command="{Binding CompleteTaskCommand}" />
 
                     <!-- Workflow_LoadFix spec 8.5: declared after 'Task abschliessen' with the same dock
-                         side, so it sits directly to its left. Skips Vereinfachen, Review and Review
-                         umsetzen - a running one is cancelled - and starts the implementation phase,
-                         with subtasks when the checkbox says so. Disabled until the specification
-                         phase is done. -->
+                         side, so it sits directly to its left. Skips every phase between Spezifikation
+                         and Implementierung in either review mode - a running one is cancelled - and
+                         starts the implementation phase, with subtasks when the checkbox says so.
+                         Disabled until the specification phase is done. -->
                     <Button DockPanel.Dock="Right"
                             Margin="0,0,8,0"
                             VerticalAlignment="Center"
                             Style="{StaticResource MaterialDesignRaisedButton}"
                             Content="Implementierung beginnen"
                             ToolTipService.ShowOnDisabled="True"
-                            ToolTip="Vereinfachen, Review und Review umsetzen überspringen und sofort mit der Implementierung beginnen. Eine laufende Phase wird abgebrochen. Mit Subtasks, wenn 'Subtasks' ausgewählt ist."
+                            ToolTip="Alle Phasen zwischen Spezifikation und Implementierung überspringen und sofort mit der Implementierung beginnen. Eine laufende Phase wird abgebrochen. Mit Subtasks, wenn 'Subtasks' ausgewählt ist."
                             Visibility="{Binding IsTaskFinished, Converter={StaticResource InverseBooleanToVisibilityConverter}}"
                             Command="{Binding StartImplementationCommand}" />
 
@@ -262,6 +262,22 @@
                                     Command="{Binding UnpauseCommand}">
                                 <materialDesign:PackIcon Kind="Play" Width="20" Height="20" />
                             </Button>
+                        </StackPanel>
+
+                        <!-- WF_CHALLENGE spec 7.4: Review | Challenge, locked once a phase after Spezifikation ran. -->
+                        <StackPanel Margin="0,0,24,0"
+                                    VerticalAlignment="Center"
+                                    Orientation="Horizontal"
+                                    IsEnabled="{Binding IsReviewModeEditable}"
+                                    ToolTipService.ShowOnDisabled="True"
+                                    ToolTip="Prüfmodus des Tasks. Review: Vereinfachen, Review, Review umsetzen. Challenge: Spezifikation in vier Schritten adversarial prüfen (Rekonstruktion, Angriff, Widerlegung, Resolvement), danach Vereinfachen - gedacht für mittlere und große Tasks. Umschaltbar, solange nach der Spezifikation noch keine Phase gelaufen ist.">
+                            <TextBlock VerticalAlignment="Center" Text="Review" />
+                            <ToggleButton Margin="8,0"
+                                          VerticalAlignment="Center"
+                                          Style="{StaticResource MaterialDesignSwitchToggleButton}"
+                                          AutomationProperties.AutomationId="ReviewModeSwitch"
+                                          IsChecked="{Binding IsChallengeMode, Mode=TwoWay}" />
+                            <TextBlock VerticalAlignment="Center" Text="Challenge" />
                         </StackPanel>
 
                         <!-- The wrapper keeps the tab's DataContext for the Visibility binding while

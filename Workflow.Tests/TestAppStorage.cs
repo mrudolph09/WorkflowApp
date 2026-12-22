@@ -6,7 +6,7 @@ namespace Workflow.Tests;
 
 /// <summary>
 /// Aims <see cref="AppStorage.Root"/> at a temporary folder for the whole test run, so no test ever
-/// writes approvals or desktop job results into the real %LOCALAPPDATA%\Workflow. Every test uses its
+/// writes desktop job results into the real %LOCALAPPDATA%\Workflow. Every test uses its
 /// own temporary task and subtask folders, and storage is keyed by their paths, so tests running in
 /// parallel never share a file.
 /// </summary>

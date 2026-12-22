@@ -10,7 +10,7 @@ using Workflow.Tests.Fakes;
 
 namespace Workflow.Tests;
 
-public sealed class WorkflowOrchestratorTests : IDisposable
+public sealed partial class WorkflowOrchestratorTests : IDisposable
 {
     private readonly string _root;
     private readonly string _promptDir;
@@ -56,18 +56,19 @@ public sealed class WorkflowOrchestratorTests : IDisposable
     }
 
     // The decision pre-flight (B7) is switched off here: it is not the subject of these tests, and
-    // it would put a decisions session and an approval hold in front of every subtask run. Its own
+    // it would put a decisions session in front of every subtask run. Its own
     // tests further down build their orchestrator with CreateUnattendedOrchestrator.
     private WorkflowOrchestrator CreateOrchestrator(
-        Func<TimeSpan, CancellationToken, Task>? settleDelay = null) => new(
+        Func<TimeSpan, CancellationToken, Task>? settleDelay = null,
+        ITaskStateStore? state = null) => new(
         new PromptTemplateService(_promptDir),
         new AutoAnswerService(_rulesPath, overridePath: null),
         new ArtifactWatcherFactory(),
-        _state,
+        state ?? _state,
         TimeSpan.FromMilliseconds(20),
         TimeSpan.FromMilliseconds(40),
         settleDelay,
-        requireDecisionApproval: false);
+        runDecisionPreflight: false);
 
     /// <summary>
     /// An <see cref="IProgress{T}"/> that records on the thread that reports, in report order.
@@ -486,7 +487,8 @@ public sealed class WorkflowOrchestratorTests : IDisposable
     private WorkflowRunRequest CreateRequest(
         FakeTerminalController terminal,
         ManualPhaseSignal signal,
-        IProgress<string?>? launcherStatus = null) =>
+        IProgress<string?>? launcherStatus = null,
+        Func<ReviewMode>? mode = null) =>
         new(_paths, "Beschreibung", terminal, signal, new InlineProgress<PhaseProgress>(p =>
         {
             lock (_progress)
@@ -494,7 +496,8 @@ public sealed class WorkflowOrchestratorTests : IDisposable
                 _progress.Add(p);
             }
         }),
-        LauncherStatus: launcherStatus);
+        LauncherStatus: launcherStatus,
+        Mode: mode);
 
     private void WriteArtifacts(params string[] paths)
     {
@@ -506,7 +509,49 @@ public sealed class WorkflowOrchestratorTests : IDisposable
 
     /// <summary>True once the given phase's test prompt (<c>PROMPT {Phase} ...</c>) has been pasted.</summary>
     private static bool PromptPasted(FakeTerminalController terminal, WorkflowPhase phase) =>
-        terminal.Pasted.ToArray().Any(p => p.Contains($"PROMPT {phase} ", StringComparison.Ordinal));
+        terminal.Pasted.ToArray().Any(p => PromptText(p).Contains($"PROMPT {phase} ", StringComparison.Ordinal));
+
+    /// <summary>The prompt file a Codex phase's one-line pointer names, or null when the paste is no pointer.</summary>
+    /// <param name="pasted">The text that was pasted into the terminal.</param>
+    private static string? PromptFileOf(string pasted)
+    {
+        const string Prefix = "Read the file \"";
+
+        if (!pasted.StartsWith(Prefix, StringComparison.Ordinal))
+        {
+            return null;
+        }
+
+        // A Windows path cannot contain a quote, so the next one closes the path.
+        var end = pasted.IndexOf('"', Prefix.Length);
+
+        return end < 0 ? null : pasted[Prefix.Length..end];
+    }
+
+    /// <summary>
+    /// The prompt behind a paste: the content of the file a pointer names (empty when the file is
+    /// gone), otherwise the pasted text itself.
+    /// </summary>
+    /// <param name="pasted">The text that was pasted into the terminal.</param>
+    private static string PromptText(string pasted)
+    {
+        var file = PromptFileOf(pasted);
+
+        if (file is null)
+        {
+            return pasted;
+        }
+
+        try
+        {
+            return File.ReadAllText(file);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // The session ended between the poll and the read: the orchestrator deleted the file.
+            return string.Empty;
+        }
+    }
 
     /// <summary>
     /// Plays the simplifier: waits until its prompt was pasted - so the orchestrator's deletion of a
@@ -764,10 +809,10 @@ public sealed class WorkflowOrchestratorTests : IDisposable
             StringComparison.Ordinal);
         WriteArtifacts(_paths.ReviewAbsolute);
 
-        // Phase 4 -> BOTH spec and plan content change (CompletionRule.AllContentChanged).
+        // Phase 4 -> the resolver publishes its final report after all edits.
         await WaitUntil(() => terminal.StartedSessions.Count >= 4, cts.Token);
         await Task.Delay(80, cts.Token);
-        WriteArtifacts(_paths.SpecAbsolute, _paths.PlanAbsolute);
+        WriteArtifacts(_paths.ReviewResolutionAbsolute);
 
         // Phase 5 -> waits for the manual signal.
         await WaitUntil(() => terminal.StartedSessions.Count >= 5, cts.Token);
@@ -851,7 +896,7 @@ public sealed class WorkflowOrchestratorTests : IDisposable
         await WaitForPhaseAsync(WorkflowPhase.Review, cts.Token);
         WriteArtifacts(_paths.ReviewAbsolute);
         await WaitForPhaseAsync(WorkflowPhase.ResolveReview, cts.Token);
-        WriteArtifacts(_paths.SpecAbsolute, _paths.PlanAbsolute);
+        WriteArtifacts(_paths.ReviewResolutionAbsolute);
         await WaitForPhaseAsync(WorkflowPhase.Implementation, cts.Token);
 
         // The stale marker must be gone, so the implementation is still waiting.
@@ -992,9 +1037,9 @@ public sealed class WorkflowOrchestratorTests : IDisposable
     {
         // A previously finished task, re-entered at Review umsetzen.
         var finished = new TaskState { TaskDescription = "d", UpdatedUtc = DateTimeOffset.UtcNow };
-        foreach (var definition in PhaseCatalog.All)
+        foreach (var phase in PhasePipeline.For(ReviewMode.Review))
         {
-            finished.Phases.Add(new TaskPhaseState(definition.Phase, PhaseStatus.Completed, DateTimeOffset.UtcNow));
+            finished.Phases.Add(new TaskPhaseState(phase, PhaseStatus.Completed, DateTimeOffset.UtcNow));
         }
 
         _state.Seed(_paths, finished);
@@ -1058,6 +1103,403 @@ public sealed class WorkflowOrchestratorTests : IDisposable
         Assert.Equal(PhaseStatus.Skipped, journal.Phases[(int)WorkflowPhase.Review].Status);
         Assert.Equal(PhaseStatus.Skipped, journal.Phases[(int)WorkflowPhase.ResolveReview].Status);
         Assert.Equal(PhaseStatus.Active, journal.Phases[(int)WorkflowPhase.Implementation].Status);
+
+        await cts.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run);
+    }
+
+    // --- Challenge mode: the pipeline of the mode (WF_CHALLENGE spec 7.1, D11) -----------------
+
+    private static readonly DateTimeOffset ChallengeStamp = new(2026, 12, 17, 10, 0, 0, TimeSpan.Zero);
+
+    /// <summary>The report a challenge phase writes and watches for.</summary>
+    private string ChallengeReport(WorkflowPhase phase) => phase switch
+    {
+        WorkflowPhase.Reconstruction => _paths.ReconstructionAbsolute,
+        WorkflowPhase.Attack => _paths.AttackAbsolute,
+        WorkflowPhase.Refutation => _paths.RefutationAbsolute,
+        WorkflowPhase.ChallengeResolution => _paths.ResolutionAbsolute,
+        WorkflowPhase.ChallengeSimplifier => _paths.SimplifiedAbsolute,
+        _ => throw new ArgumentOutOfRangeException(nameof(phase)),
+    };
+
+    /// <summary>The files that complete a phase of the Challenge pipeline.</summary>
+    private string[] ChallengeArtifacts(WorkflowPhase phase) => phase switch
+    {
+        WorkflowPhase.Specification => [_paths.SpecAbsolute, _paths.PlanAbsolute],
+        WorkflowPhase.Implementation => [_paths.DoneAbsolute],
+        _ => [ChallengeReport(phase)],
+    };
+
+    /// <summary>Seeds a Challenge journal in which all seven phases are Completed - a finished task.</summary>
+    private void SeedCompletedChallengeJournal()
+    {
+        var journal = new TaskState
+        {
+            TaskDescription = "d",
+            ReviewMode = ReviewMode.Challenge,
+            CreatedUtc = ChallengeStamp,
+            UpdatedUtc = ChallengeStamp,
+        };
+
+        foreach (var phase in PhasePipeline.For(ReviewMode.Challenge))
+        {
+            journal.Phases.Add(new TaskPhaseState(phase, PhaseStatus.Completed, ChallengeStamp));
+        }
+
+        _state.Seed(_paths, journal);
+    }
+
+    private WorkflowPhase[] ActivePhases()
+    {
+        lock (_progress)
+        {
+            return [.. _progress.Where(p => p.Status == PhaseStatus.Active).Select(p => p.Phase)];
+        }
+    }
+
+    private bool ProgressNames(WorkflowPhase phase)
+    {
+        lock (_progress)
+        {
+            return _progress.Any(p => p.Phase == phase);
+        }
+    }
+
+    private bool ProgressCompleted(WorkflowPhase phase)
+    {
+        lock (_progress)
+        {
+            return _progress.Any(p => p.Phase == phase && p.Status == PhaseStatus.Completed);
+        }
+    }
+
+    /// <summary>
+    /// A journal that notes which of the given reports still exist at the moment
+    /// <see cref="ReplacePhases"/> is called, and forwards every call to the wrapped fake.
+    /// </summary>
+    private sealed class ReportObservingStateStore(FakeTaskStateStore inner, IReadOnlyList<string> reports)
+        : ITaskStateStore
+    {
+        public List<string[]> ExistingAtReplace { get; } = [];
+
+        public TaskState? TryLoad(TaskPaths paths) => inner.TryLoad(paths);
+
+        public bool TryCreate(TaskPaths paths) => inner.TryCreate(paths);
+
+        public void SaveDescription(TaskPaths paths, string taskDescription) =>
+            inner.SaveDescription(paths, taskDescription);
+
+        public void RecordPhase(TaskPaths paths, WorkflowPhase phase, PhaseStatus status) =>
+            inner.RecordPhase(paths, phase, status);
+
+        public TaskState? TrySkipPhases(TaskPaths paths, IReadOnlyCollection<WorkflowPhase> phases) =>
+            inner.TrySkipPhases(paths, phases);
+
+        public void ReplacePhases(TaskPaths paths, IReadOnlyList<TaskPhaseState> phases)
+        {
+            ExistingAtReplace.Add([.. reports.Where(File.Exists)]);
+            inner.ReplacePhases(paths, phases);
+        }
+
+        public void SetDismissed(TaskPaths paths, bool dismissed) => inner.SetDismissed(paths, dismissed);
+
+        public void SaveSubtaskSettings(TaskPaths paths, bool enabled, string? workflowDirectory) =>
+            inner.SaveSubtaskSettings(paths, enabled, workflowDirectory);
+
+        public void SaveReviewMode(TaskPaths paths, ReviewMode mode) => inner.SaveReviewMode(paths, mode);
+
+        public void SetImplementationCompletedManually(TaskPaths paths, bool completedManually) =>
+            inner.SetImplementationCompletedManually(paths, completedManually);
+    }
+
+    [Fact]
+    public async Task RunAsync_ChallengeMode_RunsTheSevenPhasesInPipelineOrder()
+    {
+        // Arrange
+        _state.SaveReviewMode(_paths, ReviewMode.Challenge);
+        var terminal = new FakeTerminalController();
+        terminal.ReadyGate.SetResult();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        var run = CreateOrchestrator().RunAsync(
+            CreateRequest(terminal, new ManualPhaseSignal(), mode: () => ReviewMode.Challenge), cts.Token);
+
+        // Act - every phase completes on its own watched files, written after its prompt was pasted.
+        foreach (var phase in PhasePipeline.For(ReviewMode.Challenge))
+        {
+            await WaitUntil(() => PromptPasted(terminal, phase), cts.Token);
+            WriteArtifacts(ChallengeArtifacts(phase));
+        }
+
+        await run;
+
+        // Assert
+        Assert.Equal(PhasePipeline.For(ReviewMode.Challenge).ToArray(), ActivePhases());
+        Assert.Equal(7, terminal.StartedSessions.Count);
+        Assert.False(ProgressNames(WorkflowPhase.Simplifier));
+        Assert.False(ProgressNames(WorkflowPhase.Review));
+        Assert.False(ProgressNames(WorkflowPhase.ResolveReview));
+    }
+
+    [Theory]
+    [InlineData(WorkflowPhase.Reconstruction)]
+    [InlineData(WorkflowPhase.Attack)]
+    [InlineData(WorkflowPhase.Refutation)]
+    [InlineData(WorkflowPhase.ChallengeResolution)]
+    [InlineData(WorkflowPhase.ChallengeSimplifier)]
+    public async Task RunAsync_StaleChallengeReport_IsDeletedBeforeThePhaseSessionStarts(WorkflowPhase phase)
+    {
+        // Arrange - a report left by an earlier cycle would satisfy the FilesExist watcher at once.
+        _state.SaveReviewMode(_paths, ReviewMode.Challenge);
+        var report = ChallengeReport(phase);
+        await File.WriteAllTextAsync(report, "left over from a previous cycle");
+        var terminal = new FakeTerminalController();
+        terminal.ReadyGate.SetResult();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var request = CreateRequest(terminal, new ManualPhaseSignal(), mode: () => ReviewMode.Challenge)
+            with { StartPhase = phase };
+
+        // Act
+        var run = CreateOrchestrator().RunAsync(request, cts.Token);
+        await WaitUntil(() => PromptPasted(terminal, phase), cts.Token);
+        await Task.Delay(300, cts.Token);
+
+        // Assert - the stale report is gone, so the phase still waits for its own.
+        Assert.False(File.Exists(report));
+        Assert.Single(terminal.StartedSessions);
+        Assert.False(ProgressCompleted(phase));
+
+        await cts.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run);
+    }
+
+    [Fact]
+    public async Task RunAsync_ChallengeStartAtRefutation_KeepsEarlierEntriesAndClearsTheRest()
+    {
+        // Arrange
+        SeedCompletedChallengeJournal();
+        var terminal = new FakeTerminalController();
+        terminal.ReadyGate.SetResult();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var request = CreateRequest(terminal, new ManualPhaseSignal(), mode: () => ReviewMode.Challenge)
+            with { StartPhase = WorkflowPhase.Refutation };
+
+        // Act
+        var run = CreateOrchestrator().RunAsync(request, cts.Token);
+        await WaitForPhaseAsync(WorkflowPhase.Refutation, cts.Token);
+
+        // Assert - entries strictly before the start phase in the Challenge pipeline are kept.
+        var replaced = _state.Replacements[^1].Phases.ToDictionary(entry => entry.Phase, entry => entry.Status);
+        Assert.Equal(7, replaced.Count);
+        Assert.Equal(PhaseStatus.Completed, replaced[WorkflowPhase.Specification]);
+        Assert.Equal(PhaseStatus.Completed, replaced[WorkflowPhase.Reconstruction]);
+        Assert.Equal(PhaseStatus.Completed, replaced[WorkflowPhase.Attack]);
+        Assert.Equal(PhaseStatus.Pending, replaced[WorkflowPhase.Refutation]);
+        Assert.Equal(PhaseStatus.Pending, replaced[WorkflowPhase.ChallengeResolution]);
+        Assert.Equal(PhaseStatus.Pending, replaced[WorkflowPhase.ChallengeSimplifier]);
+        Assert.Equal(PhaseStatus.Pending, replaced[WorkflowPhase.Implementation]);
+
+        await cts.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run);
+    }
+
+    [Fact]
+    public async Task RunAsync_ChallengeRestartAtAttack_DeletesTheLaterReportsBeforeTheJournalReset()
+    {
+        // Arrange - D11: a crash between the journal reset and a phase's own deletion must not leave
+        // an invalidated report for recovery to promote. The reconstruction report belongs to a
+        // retained predecessor and stays.
+        SeedCompletedChallengeJournal();
+        string[] later =
+        [
+            _paths.AttackAbsolute,
+            _paths.RefutationAbsolute,
+            _paths.ResolutionAbsolute,
+            _paths.SimplifiedAbsolute,
+        ];
+        WriteArtifacts([.. later, _paths.ReconstructionAbsolute]);
+        var store = new ReportObservingStateStore(_state, later);
+        var terminal = new FakeTerminalController();
+        terminal.ReadyGate.SetResult();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var request = CreateRequest(terminal, new ManualPhaseSignal(), mode: () => ReviewMode.Challenge)
+            with { StartPhase = WorkflowPhase.Attack };
+
+        // Act
+        var run = CreateOrchestrator(state: store).RunAsync(request, cts.Token);
+        await WaitForPhaseAsync(WorkflowPhase.Attack, cts.Token);
+
+        // Assert - at the moment of the journal reset all four later reports were already gone.
+        var existing = Assert.Single(store.ExistingAtReplace);
+        Assert.Empty(existing);
+        Assert.True(File.Exists(_paths.ReconstructionAbsolute));
+
+        await cts.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run);
+    }
+
+    [Fact]
+    public async Task RunAsync_ChallengeRestartWithUndeletableAttackReport_ThrowsBeforeTheJournalIsTouched()
+    {
+        // Arrange - a read-only attack report cannot be deleted.
+        SeedCompletedChallengeJournal();
+        await File.WriteAllTextAsync(_paths.AttackAbsolute, "left over from a previous cycle");
+        File.SetAttributes(_paths.AttackAbsolute, FileAttributes.ReadOnly);
+        var terminal = new FakeTerminalController();
+        terminal.ReadyGate.SetResult();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var request = CreateRequest(terminal, new ManualPhaseSignal(), mode: () => ReviewMode.Challenge)
+            with { StartPhase = WorkflowPhase.Attack };
+
+        try
+        {
+            // Act
+            var error = await Assert.ThrowsAsync<IOException>(
+                () => CreateOrchestrator().RunAsync(request, cts.Token));
+
+            // Assert - no reset, no record, no session: every Completed entry still has its report.
+            Assert.Contains(_paths.AttackAbsolute, error.Message, StringComparison.Ordinal);
+            Assert.Empty(_state.Replacements);
+            Assert.Empty(_state.Recorded);
+            Assert.Empty(terminal.StartedSessions);
+            var journal = _state.TryLoad(_paths);
+            Assert.NotNull(journal);
+            Assert.All(journal.Phases, entry => Assert.Equal(PhaseStatus.Completed, entry.Status));
+        }
+        finally
+        {
+            File.SetAttributes(_paths.AttackAbsolute, FileAttributes.Normal);
+        }
+    }
+
+    [Fact]
+    public async Task RunAsync_ModeChangesDuringSpecification_ContinuesInTheNewPipeline()
+    {
+        // Arrange
+        var mode = ReviewMode.Review;
+        var terminal = new FakeTerminalController();
+        terminal.ReadyGate.SetResult();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var run = CreateOrchestrator().RunAsync(
+            CreateRequest(terminal, new ManualPhaseSignal(), mode: () => mode), cts.Token);
+        await WaitForPhaseAsync(WorkflowPhase.Specification, cts.Token);
+
+        // Act - the switch is toggled while Spezifikation runs.
+        mode = ReviewMode.Challenge;
+        _state.SaveReviewMode(_paths, ReviewMode.Challenge);
+        WriteArtifacts(_paths.SpecAbsolute, _paths.PlanAbsolute);
+        await WaitForPhaseAsync(WorkflowPhase.Reconstruction, cts.Token);
+
+        // Assert
+        Assert.Equal([WorkflowPhase.Specification, WorkflowPhase.Reconstruction], ActivePhases());
+        Assert.False(ProgressNames(WorkflowPhase.Simplifier));
+
+        await cts.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run);
+    }
+
+    [Fact]
+    public async Task RunAsync_ModeChangesWhileHeldByThePauseGateAfterSpecification_ContinuesInTheNewPipeline()
+    {
+        // Arrange
+        var mode = ReviewMode.Review;
+        var terminal = new FakeTerminalController();
+        terminal.ReadyGate.SetResult();
+        var pause = new PhasePauseGate();
+        pause.Pause();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var run = CreateOrchestrator().RunAsync(
+            CreateRequest(terminal, new ManualPhaseSignal(), mode: () => mode) with { Pause = pause }, cts.Token);
+        await WaitUntil(() => PromptPasted(terminal, WorkflowPhase.Specification), cts.Token);
+        WriteArtifacts(_paths.SpecAbsolute, _paths.PlanAbsolute);
+        await WaitForPhaseCompletedAsync(WorkflowPhase.Specification, cts.Token);
+        await Task.Delay(300, cts.Token);
+        Assert.Single(terminal.StartedSessions);
+
+        // Act - the switch is toggled only while the run is held, then Play.
+        mode = ReviewMode.Challenge;
+        _state.SaveReviewMode(_paths, ReviewMode.Challenge);
+        pause.Unpause();
+        await WaitForPhaseAsync(WorkflowPhase.Reconstruction, cts.Token);
+
+        // Assert - the mode was read after the hold, not before it.
+        Assert.Equal([WorkflowPhase.Specification, WorkflowPhase.Reconstruction], ActivePhases());
+        Assert.False(ProgressNames(WorkflowPhase.Simplifier));
+
+        await cts.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run);
+    }
+
+    [Fact]
+    public async Task RunAsync_ToggleToChallengeDuringSpecification_DeletesAStaleReconstructionReportBeforeItsSession()
+    {
+        // Arrange - the run starts in Review mode, so the D11 step deletes nothing; only the phase's
+        // own deletion before its baseline protects Reconstruction from the stale report.
+        await File.WriteAllTextAsync(_paths.ReconstructionAbsolute, "left over from a previous cycle");
+        var mode = ReviewMode.Review;
+        var terminal = new FakeTerminalController();
+        terminal.ReadyGate.SetResult();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var run = CreateOrchestrator().RunAsync(
+            CreateRequest(terminal, new ManualPhaseSignal(), mode: () => mode), cts.Token);
+        await WaitForPhaseAsync(WorkflowPhase.Specification, cts.Token);
+
+        // Act
+        mode = ReviewMode.Challenge;
+        _state.SaveReviewMode(_paths, ReviewMode.Challenge);
+        WriteArtifacts(_paths.SpecAbsolute, _paths.PlanAbsolute);
+        await WaitUntil(() => PromptPasted(terminal, WorkflowPhase.Reconstruction), cts.Token);
+        await Task.Delay(300, cts.Token);
+
+        // Assert
+        Assert.False(File.Exists(_paths.ReconstructionAbsolute));
+        Assert.False(ProgressCompleted(WorkflowPhase.Reconstruction));
+        Assert.Equal(2, terminal.StartedSessions.Count);
+
+        await cts.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run);
+    }
+
+    [Fact]
+    public async Task RunAsync_StartPhaseOutsideThePipeline_Throws()
+    {
+        // Arrange - Attack is not a phase of the Review pipeline; its report must survive too.
+        await File.WriteAllTextAsync(_paths.AttackAbsolute, "report of another mode");
+        var terminal = new FakeTerminalController();
+        terminal.ReadyGate.SetResult();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var request = CreateRequest(terminal, new ManualPhaseSignal()) with { StartPhase = WorkflowPhase.Attack };
+
+        // Act & Assert
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => CreateOrchestrator().RunAsync(request, cts.Token));
+        Assert.Empty(_state.Recorded);
+        Assert.Empty(_state.Replacements);
+        Assert.Empty(terminal.StartedSessions);
+        Assert.True(File.Exists(_paths.AttackAbsolute));
+    }
+
+    [Fact]
+    public async Task RunAsync_ChallengePhase_RendersTheChallengeTokens()
+    {
+        // Arrange
+        await File.WriteAllTextAsync(
+            Path.Combine(_promptDir, PhaseCatalog.For(WorkflowPhase.Attack).PromptFile),
+            "PROMPT Attack {attack_path} {reconstruction_path}");
+        _state.SaveReviewMode(_paths, ReviewMode.Challenge);
+        var terminal = new FakeTerminalController();
+        terminal.ReadyGate.SetResult();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var request = CreateRequest(terminal, new ManualPhaseSignal(), mode: () => ReviewMode.Challenge)
+            with { StartPhase = WorkflowPhase.Attack };
+
+        // Act
+        var run = CreateOrchestrator().RunAsync(request, cts.Token);
+        await WaitUntil(() => PromptPasted(terminal, WorkflowPhase.Attack), cts.Token);
+
+        // Assert
+        var pasted = terminal.Pasted.ToArray().Select(PromptText).Single(p => p.Contains("PROMPT Attack ", StringComparison.Ordinal));
+        Assert.Contains("-challenge-2-attack.md", pasted, StringComparison.Ordinal);
+        Assert.Contains("-challenge-1-reconstruction.md", pasted, StringComparison.Ordinal);
 
         await cts.CancelAsync();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run);
@@ -1623,15 +2065,17 @@ public sealed class WorkflowOrchestratorTests : IDisposable
 
     private const string CodexChipScreen = "› [Pasted Content 1170 chars]\n100% context left";
 
-    private const string CodexTextScreen = "› /review Du bist ein adversarialer Reviewer.\n100% context left";
+    /// <summary>The composer showing the text that was actually pasted, with no chip.</summary>
+    private static string CodexTextScreen(FakeTerminalController terminal) =>
+        "› " + terminal.Pasted[^1] + "\n100% context left";
 
     private const string CodexWorkingScreen = "• Working (0s • esc to interrupt)\n› Ask Codex to do anything";
 
     private const string CodexStartupScreen = "• Starting MCP servers (0/2): context7 (0s • esc to interrupt)\n› Ask Codex to do anything";
 
     /// <summary>The startup footer back on screen with the pasted prompt as composer text and no chip.</summary>
-    private const string CodexStartupTextScreen =
-        "• Starting MCP servers (1/2): context7 (0s • esc to interrupt)\n› /review Du bist ein adversarialer Reviewer.";
+    private static string CodexStartupTextScreen(FakeTerminalController terminal) =>
+        "• Starting MCP servers (1/2): context7 (0s • esc to interrupt)\n› " + terminal.Pasted[^1];
 
     /// <summary>Bare carriage returns written before the second session's launcher command.</summary>
     /// <remarks>The next phase's session may write its own CR; only the Review session's count.</remarks>
@@ -1655,7 +2099,7 @@ public sealed class WorkflowOrchestratorTests : IDisposable
         var terminal = new FakeTerminalController { CurrentSnapshot = CodexIdleScreen };
         terminal.OnPaste = () =>
         {
-            terminal.CurrentSnapshot = CodexTextScreen;
+            terminal.CurrentSnapshot = CodexTextScreen(terminal);
             terminal.EmitOutput();
         };
         terminal.OnCarriageReturn = () =>
@@ -1839,7 +2283,12 @@ public sealed class WorkflowOrchestratorTests : IDisposable
         // Arrange - the startup footer never clears and the paste shows no chip: neither the footer
         // nor the chip can ever prove a submit, so only today's single Enter is written.
         var terminal = new FakeTerminalController { CurrentSnapshot = CodexStartupScreen };
-        terminal.OnPaste = terminal.EmitOutput;
+        terminal.OnPaste = () =>
+        {
+            // The pasted text stands in the composer; only the footer stays the startup footer.
+            terminal.CurrentSnapshot = CodexStartupTextScreen(terminal);
+            terminal.EmitOutput();
+        };
         var signal = new ManualPhaseSignal();
         var reports = new List<string?>();
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
@@ -1962,7 +2411,7 @@ public sealed class WorkflowOrchestratorTests : IDisposable
         var terminal = new FakeTerminalController { CurrentSnapshot = CodexIdleScreen };
         terminal.OnPaste = () =>
         {
-            terminal.CurrentSnapshot = CodexStartupTextScreen;
+            terminal.CurrentSnapshot = CodexStartupTextScreen(terminal);
             terminal.EmitOutput();
         };
         terminal.OnCarriageReturn = terminal.EmitOutput;
@@ -2323,7 +2772,7 @@ public sealed class WorkflowOrchestratorTests : IDisposable
         WriteArtifacts(_paths.ReviewAbsolute);
         await WaitUntil(() => terminal.StartedSessions.Count >= 4, cts.Token);
         await Task.Delay(80, cts.Token);
-        WriteArtifacts(_paths.SpecAbsolute, _paths.PlanAbsolute);
+        WriteArtifacts(_paths.ReviewResolutionAbsolute);
 
         // The implementation runs as a SUBTASK run: the decomposition prompt, aimed at the directory
         // the user picked after the run had already started. Captured at run entry it would have been
@@ -3383,7 +3832,7 @@ public sealed class WorkflowOrchestratorTests : IDisposable
             TimeSpan.FromMilliseconds(40),
             gate: gate,
             desktopJobs: runner,
-            requireDecisionApproval: false);
+            runDecisionPreflight: false);
     }
 
     [Fact]
@@ -5049,21 +5498,20 @@ public sealed class WorkflowOrchestratorTests : IDisposable
     }
 
     [Fact]
-    public async Task PhaseFour_HoldForDecisionApproval_ShowsTheCountsNotDecomposing()
+    public async Task PhaseFour_DecisionPreflightOnAReusedIndex_ShowsTheCountsNotDecomposing()
     {
-        // Arrange - a reused index and unapproved decisions: the run holds before the first subtask.
+        // Arrange - a reused index and no decisions.md: the decision pre-flight runs before the first subtask.
         var tracking = ArrangeDecomposedSubtaskRun("ST-001-alpha", "ST-002-beta");
         StageSubtask(tracking, "ST-002-beta", "complete");
         WriteDecisionsPrompt();
-        WriteDecisions(tracking, "## D-001\n- policy: use-default\n");
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
 
         // Act
-        var (run, terminal, pause, _) = StartPreflightRun(tracking, cts.Token);
-        await WaitUntil(() => pause.IsPaused, cts.Token);
+        var (run, terminal, _, _) = StartPreflightRun(tracking, cts.Token);
+        await WaitForPasteAsync(terminal, 0, cts.Token);
 
-        // Assert - nothing started, and the indicator shows what the index says.
-        Assert.Empty(terminal.StartedSessions);
+        // Assert - the pre-flight session runs, and the indicator shows what the index says.
+        Assert.Contains("ENTSCHEIDUNGEN", terminal.Pasted[0], StringComparison.Ordinal);
         var reports = SubtaskReports();
         Assert.DoesNotContain(reports, r => r.Stage == SubtaskStage.Decomposing);
         var last = reports[^1];
@@ -5323,7 +5771,7 @@ public sealed class WorkflowOrchestratorTests : IDisposable
             TimeSpan.FromMilliseconds(20),
             TimeSpan.FromMilliseconds(40),
             settleDelay,
-            requireDecisionApproval: false);
+            runDecisionPreflight: false);
     }
 
     private static async Task WaitUntilAsync(Func<bool> condition)
@@ -5739,7 +6187,7 @@ public sealed class WorkflowOrchestratorTests : IDisposable
     private WorkflowOrchestrator CreateUnattendedOrchestrator(
         StallPolicy? stall = null,
         IDesktopJobClock? clock = null,
-        bool requireDecisionApproval = true,
+        bool runDecisionPreflight = true,
         string? noHumanPromptPath = null) => new(
         new PromptTemplateService(_promptDir),
         new AutoAnswerService(_rulesPath, overridePath: null),
@@ -5749,7 +6197,7 @@ public sealed class WorkflowOrchestratorTests : IDisposable
         TimeSpan.FromMilliseconds(40),
         stall: stall,
         clock: clock,
-        requireDecisionApproval: requireDecisionApproval,
+        runDecisionPreflight: runDecisionPreflight,
         noHumanPromptPath: noHumanPromptPath);
 
     /// <summary>The system prompt file the launcher line hands to the CLI.</summary>
@@ -5788,7 +6236,7 @@ public sealed class WorkflowOrchestratorTests : IDisposable
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
 
         // Act
-        var run = CreateUnattendedOrchestrator(requireDecisionApproval: false).RunAsync(
+        var run = CreateUnattendedOrchestrator(runDecisionPreflight: false).RunAsync(
             CreateSubtaskRequest(terminal, new ManualPhaseSignal(), tracking.WorkflowDirectory), cts.Token);
         await WaitForPasteAsync(terminal, 0, cts.Token);
         var decompositionLauncher = terminal.Sent[1];
@@ -5836,7 +6284,7 @@ public sealed class WorkflowOrchestratorTests : IDisposable
 
         // Act
         var error = await Assert.ThrowsAsync<PromptTemplateException>(() =>
-            CreateUnattendedOrchestrator(requireDecisionApproval: false, noHumanPromptPath: missing).RunAsync(
+            CreateUnattendedOrchestrator(runDecisionPreflight: false, noHumanPromptPath: missing).RunAsync(
                 CreateSubtaskRequest(terminal, new ManualPhaseSignal(), tracking.WorkflowDirectory), cts.Token));
 
         // Assert
@@ -5856,7 +6304,7 @@ public sealed class WorkflowOrchestratorTests : IDisposable
         var lastWriteBeforePaste = new List<string?>();
         terminal.OnPaste = () => lastWriteBeforePaste.Add(terminal.Sent.LastOrDefault());
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
-        var run = CreateUnattendedOrchestrator(QuarterHourStall, new SteppedClock(), requireDecisionApproval: false)
+        var run = CreateUnattendedOrchestrator(QuarterHourStall, new SteppedClock(), runDecisionPreflight: false)
             .RunAsync(CreateSubtaskRequest(terminal, new ManualPhaseSignal(), tracking.WorkflowDirectory), cts.Token);
         await WaitForPasteAsync(terminal, 0, cts.Token);
 
@@ -5889,7 +6337,7 @@ public sealed class WorkflowOrchestratorTests : IDisposable
             File.Exists(tracking.SubtaskStatusFile("ST-001-alpha")),
             File.Exists(tracking.SubtaskResultFile("ST-001-alpha"))));
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
-        var run = CreateUnattendedOrchestrator(QuarterHourStall, clock, requireDecisionApproval: false)
+        var run = CreateUnattendedOrchestrator(QuarterHourStall, clock, runDecisionPreflight: false)
             .RunAsync(CreateSubtaskRequest(terminal, new ManualPhaseSignal(), tracking.WorkflowDirectory), cts.Token);
         await WaitForPasteAsync(terminal, 0, cts.Token);
         terminal.BackdateOutput(TimeSpan.FromMinutes(16));
@@ -5927,7 +6375,7 @@ public sealed class WorkflowOrchestratorTests : IDisposable
         terminal.ReadyGate.SetResult();
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
         var stall = new StallPolicy(TimeSpan.FromMilliseconds(400), TimeSpan.FromMilliseconds(20));
-        var run = CreateUnattendedOrchestrator(stall, requireDecisionApproval: false)
+        var run = CreateUnattendedOrchestrator(stall, runDecisionPreflight: false)
             .RunAsync(CreateSubtaskRequest(terminal, new ManualPhaseSignal(), tracking.WorkflowDirectory), cts.Token);
         await WaitForPasteAsync(terminal, 0, cts.Token);
 
@@ -5973,13 +6421,9 @@ public sealed class WorkflowOrchestratorTests : IDisposable
         await run;
     }
 
-    // --- Decision pre-flight with hash-bound approval (B7) -------------------------------------
+    // --- Decision pre-flight without approval (WF_SubtasksFix) --------------------------------
 
     private const string DecisionsPromptFile = "create_decisions.md";
-
-    /// <summary>The hold's status line, naming the first eight hex digits of the decisions shown.</summary>
-    private static string DecisionsAwaitApprovalMessage(SubtaskPaths tracking) =>
-        $"Entscheidungen prüfen (decisions.md {Sha256Of(DecisionsFile(tracking))[..8]}…): freigeben mit Play";
 
     // Every token of the pre-flight's set that create_decisions.md uses, so a dropped one throws.
     private void WriteDecisionsPrompt() => File.WriteAllText(
@@ -5988,50 +6432,17 @@ public sealed class WorkflowOrchestratorTests : IDisposable
 
     private static string DecisionsFile(SubtaskPaths tracking) => Path.Combine(tracking.TaskDirectory, "decisions.md");
 
-    /// <summary>The approval in application-owned storage, outside the task folder.</summary>
-    private static string ApprovalFile(SubtaskPaths tracking) => DecisionApproval.ApprovalFile(tracking);
-
-    /// <summary>Where the approval used to live - inside the task folder, where an agent can write.</summary>
-    private static string TaskFolderApprovalFile(SubtaskPaths tracking) =>
-        Path.Combine(tracking.TaskDirectory, "decisions.approved.json");
-
-    private static string Sha256Of(string path) => Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path)));
-
     private static void WriteDecisions(SubtaskPaths tracking, string content) =>
         File.WriteAllText(DecisionsFile(tracking), content);
 
-    /// <summary>An approval as the application writes it, bound to the files on disk right now.</summary>
-    private static void WriteApproval(SubtaskPaths tracking, string taskTitle, string? path = null)
-    {
-        path ??= ApprovalFile(tracking);
-        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        File.WriteAllText(
-            path,
-            JsonSerializer.Serialize(new
-            {
-                decisionsSha256 = Sha256Of(DecisionsFile(tracking)),
-                indexSha256 = Sha256Of(tracking.ResultAbsolute),
-                taskTitle,
-                taskPath = tracking.TaskDirectory,
-                approvedUtc = DateTimeOffset.UtcNow,
-            }));
-    }
-
-    private static void AssertApprovalMatchesTheFiles(SubtaskPaths tracking, string taskTitle)
-    {
-        using var approval = JsonDocument.Parse(File.ReadAllText(ApprovalFile(tracking)));
-        var root = approval.RootElement;
-
-        Assert.Equal(Sha256Of(DecisionsFile(tracking)), root.GetProperty("decisionsSha256").GetString(), ignoreCase: true);
-        Assert.Equal(Sha256Of(tracking.ResultAbsolute), root.GetProperty("indexSha256").GetString(), ignoreCase: true);
-        Assert.Equal(taskTitle, root.GetProperty("taskTitle").GetString());
-        Assert.True(root.GetProperty("approvedUtc").TryGetDateTimeOffset(out _));
-    }
+    private static void WriteDoneMarker(SubtaskPaths tracking) => File.WriteAllText(tracking.DecisionsDoneFile, "2026-12-02T00:00:00Z");
 
     private (Task Run, FakeTerminalController Terminal, PhasePauseGate Pause, List<string?> Status) StartPreflightRun(
         SubtaskPaths tracking,
         CancellationToken cancellationToken,
-        ManualPhaseSignal? signal = null)
+        ManualPhaseSignal? signal = null,
+        StallPolicy? stall = null,
+        IDesktopJobClock? clock = null)
     {
         var terminal = new FakeTerminalController();
         terminal.ReadyGate.SetResult();
@@ -6049,58 +6460,55 @@ public sealed class WorkflowOrchestratorTests : IDisposable
             }),
         };
 
-        return (CreateUnattendedOrchestrator().RunAsync(request, cancellationToken), terminal, pause, status);
+        return (CreateUnattendedOrchestrator(stall, clock).RunAsync(request, cancellationToken), terminal, pause, status);
     }
 
     [Fact]
-    public async Task Preflight_MissingDecisions_RunsTheDecisionsSessionBeforeTheFirstSubtaskAndHoldsForApproval()
+    public async Task Preflight_MissingDecisions_EndsOnTheMarkerNotOnDecisionsAndStartsTheFirstSubtaskWithoutPause()
     {
         // Arrange
         var tracking = ArrangeDecomposedSubtaskRun("ST-001-alpha");
         WriteDecisionsPrompt();
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
-
-        // Act
         var (run, terminal, pause, status) = StartPreflightRun(tracking, cts.Token);
         await WaitForPasteAsync(terminal, 0, cts.Token);
-
-        // Assert - the pre-flight session comes first, unattended, aimed at the task folder.
         Assert.Contains("ENTSCHEIDUNGEN", terminal.Pasted[0], StringComparison.Ordinal);
-        Assert.Contains(tracking.TaskDirectory, terminal.Pasted[0], StringComparison.Ordinal);
         AssertUnattendedLauncher(terminal.Sent[1]);
 
-        // Act - the session writes decisions.md and ends; the run holds for approval.
-        WriteDecisions(tracking, "## D-001\n- policy: use-default\n");
-        await WaitUntil(() => pause.IsPaused, cts.Token);
-        await Task.Delay(300, cts.Token);
+        // Act - decisions.md alone does not end the pre-flight.
+        WriteDecisions(tracking, "## D-001\n- policy: apply\n");
+        await Task.Delay(500, cts.Token);
 
         // Assert
-        Assert.Single(terminal.StartedSessions);
-        Assert.False(File.Exists(ApprovalFile(tracking)));
-        lock (status)
-        {
-            Assert.Contains(DecisionsAwaitApprovalMessage(tracking), status);
-        }
+        Assert.Single(terminal.Pasted);
 
-        // Act - Play approves.
-        pause.Unpause();
+        // Act - the marker does.
+        WriteDoneMarker(tracking);
         await WaitForPasteAsync(terminal, 1, cts.Token);
 
         // Assert
         Assert.Contains("AUSFUEHRUNG <ST-001-alpha>", terminal.Pasted[1], StringComparison.Ordinal);
-        AssertApprovalMatchesTheFiles(tracking, _paths.TaskName);
+        Assert.False(pause.IsPaused);
+        lock (status)
+        {
+            Assert.DoesNotContain(status, message => message?.Contains("freigeben", StringComparison.Ordinal) == true);
+        }
+
         PublishSubtaskResult(tracking, "ST-001-alpha", "complete");
         await run;
+        Assert.False(File.Exists(tracking.DecisionsPendingFile));
     }
 
     [Fact]
-    public async Task Preflight_ValidApproval_StartsTheFirstSubtaskWithoutHolding()
+    public async Task Preflight_ExistingDecisions_StartsTheFirstSubtaskWithoutPreflightOrPause()
     {
-        // Arrange
+        // Arrange - legacy decisions: a filled answer, an unanswered fail entry and the catch-all fail.
         var tracking = ArrangeDecomposedSubtaskRun("ST-001-alpha");
         WriteDecisionsPrompt();
-        WriteDecisions(tracking, "## D-001\n- policy: use-default\n");
-        WriteApproval(tracking, _paths.TaskName);
+        const string legacy = "## D-001\n- default: x\n- answer: von Hand\n- policy: use-default\n\n"
+            + "## D-002\n- default: y\n- answer:\n- policy: fail\n\n"
+            + "## D-999\n- question: nicht gelistete Frage\n- policy: fail\n";
+        WriteDecisions(tracking, legacy);
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
 
         // Act
@@ -6113,74 +6521,20 @@ public sealed class WorkflowOrchestratorTests : IDisposable
         PublishSubtaskResult(tracking, "ST-001-alpha", "complete");
         await run;
         Assert.Single(terminal.StartedSessions);
+        Assert.False(File.Exists(tracking.DecisionsPendingFile));
+        Assert.Equal(legacy, await File.ReadAllTextAsync(DecisionsFile(tracking), cts.Token));
     }
 
     [Fact]
-    public async Task Preflight_DecisionsEditedAfterApproval_HoldsBeforeTheNextSubtaskSession()
+    public async Task Preflight_DecompositionInThisRun_KeepsTheDecompositionsDecisions()
     {
-        // Arrange
-        var tracking = ArrangeDecomposedSubtaskRun("ST-001-alpha", "ST-002-beta");
-        WriteDecisionsPrompt();
-        WriteDecisions(tracking, "## D-001\n- policy: use-default\n");
-        WriteApproval(tracking, _paths.TaskName);
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
-        var (run, terminal, pause, _) = StartPreflightRun(tracking, cts.Token);
-        await WaitForPasteAsync(terminal, 0, cts.Token);
-
-        // Act - decisions.md changes while alpha runs.
-        await File.AppendAllTextAsync(DecisionsFile(tracking), "- answer: nachträglich geändert\n", cts.Token);
-        PublishSubtaskResult(tracking, "ST-001-alpha", "complete");
-        await WaitUntil(() => pause.IsPaused, cts.Token);
-        await Task.Delay(300, cts.Token);
-
-        // Assert - beta has not started.
-        Assert.Single(terminal.StartedSessions);
-
-        // Act - Play re-approves the edited file.
-        pause.Unpause();
-        await WaitForPasteAsync(terminal, 1, cts.Token);
-
-        // Assert
-        Assert.Contains("AUSFUEHRUNG <ST-002-beta>", terminal.Pasted[1], StringComparison.Ordinal);
-        AssertApprovalMatchesTheFiles(tracking, _paths.TaskName);
-        PublishSubtaskResult(tracking, "ST-002-beta", "complete");
-        await run;
-    }
-
-    [Fact]
-    public async Task Preflight_RegeneratedDecisionsWithAnOldApproval_HoldsBeforeTheFirstSubtask()
-    {
-        // Arrange - the approval was given for an earlier version of decisions.md.
-        var tracking = ArrangeDecomposedSubtaskRun("ST-001-alpha");
-        WriteDecisionsPrompt();
-        WriteDecisions(tracking, "## D-001\n- policy: use-default\n");
-        WriteApproval(tracking, _paths.TaskName);
-        WriteDecisions(tracking, "## D-001\n- policy: fail\n");
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
-
-        // Act
-        var (run, terminal, pause, _) = StartPreflightRun(tracking, cts.Token);
-        await WaitUntil(() => pause.IsPaused, cts.Token);
-        await Task.Delay(300, cts.Token);
-
-        // Assert - no session at all: the file exists, so nothing is regenerated either.
-        Assert.Empty(terminal.StartedSessions);
-
-        await cts.CancelAsync();
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run);
-    }
-
-    [Fact]
-    public async Task Preflight_DecompositionInThisRun_RegeneratesTheDecisionsAndDropsTheOldApproval()
-    {
-        // Arrange - no index, but decisions.md and an approval from an earlier decomposition.
+        // Arrange - no index; decisions.md from an earlier decomposition exists.
         var tracking = new SubtaskPaths(CreateTrackingRepository(withTemplateMarker: true), _paths.TaskName);
         WriteDecompositionPrompt();
         WriteSubtaskRunPrompt();
         WriteDecisionsPrompt();
         WriteIndex(tracking, "ST-000-alt");
         WriteDecisions(tracking, "## D-001\n- policy: use-default\n");
-        WriteApproval(tracking, _paths.TaskName);
         File.Delete(tracking.ResultAbsolute);
         WriteDescription(tracking, "ST-001-alpha", "Beschreibung ST-001-alpha");
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
@@ -6188,178 +6542,250 @@ public sealed class WorkflowOrchestratorTests : IDisposable
         await WaitForPasteAsync(terminal, 0, cts.Token);
         Assert.Contains("ZERLEGUNG", terminal.Pasted[0], StringComparison.Ordinal);
 
-        // Act - decomposition publishes the index.
+        // Act - decomposition rewrites decisions.md and publishes the index.
+        const string fromDecomposition = "## D-101\n- decision: aus der Zerlegung\n";
+        WriteDecisions(tracking, fromDecomposition);
         WriteIndex(tracking, "ST-001-alpha");
         await WaitForPasteAsync(terminal, 1, cts.Token);
 
-        // Assert - the decisions session runs, and neither old file survives into it.
+        // Assert - the pre-flight starts with the decomposition's decisions untouched.
         Assert.Contains("ENTSCHEIDUNGEN", terminal.Pasted[1], StringComparison.Ordinal);
-        Assert.False(File.Exists(ApprovalFile(tracking)));
-        Assert.False(File.Exists(DecisionsFile(tracking)));
+        Assert.Equal(fromDecomposition, await File.ReadAllTextAsync(DecisionsFile(tracking), cts.Token));
 
-        // Act - the session writes the new decisions.
-        WriteDecisions(tracking, "## D-001\n- policy: desktop-job\n");
-        await WaitUntil(() => pause.IsPaused, cts.Token);
-        await Task.Delay(300, cts.Token);
+        // Act
+        WriteDoneMarker(tracking);
+        await WaitForPasteAsync(terminal, 2, cts.Token);
 
-        // Assert - held before the first subtask.
-        Assert.Equal(2, terminal.StartedSessions.Count);
-
-        await cts.CancelAsync();
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run);
+        // Assert
+        Assert.Contains("AUSFUEHRUNG <ST-001-alpha>", terminal.Pasted[2], StringComparison.Ordinal);
+        Assert.False(pause.IsPaused);
+        PublishSubtaskResult(tracking, "ST-001-alpha", "complete");
+        await run;
     }
 
     [Fact]
-    public async Task Preflight_ApprovalCopiedFromAnotherTask_HoldsAndPlayWritesThisTasksApproval()
+    public async Task Preflight_StaleDoneMarker_IsDeletedBeforeTheSession()
     {
-        // Arrange - both hashes match, only the task title gives the copy away.
+        // Arrange - a marker from an earlier pre-flight, no decisions.md.
         var tracking = ArrangeDecomposedSubtaskRun("ST-001-alpha");
         WriteDecisionsPrompt();
-        WriteDecisions(tracking, "## D-001\n- policy: use-default\n");
-        WriteApproval(tracking, "anderer-task");
+        WriteDoneMarker(tracking);
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
 
         // Act
+        var (run, terminal, _, _) = StartPreflightRun(tracking, cts.Token);
+        await WaitForPasteAsync(terminal, 0, cts.Token);
+
+        // Assert - the session started and the old marker is gone; it does not end the session.
+        Assert.Contains("ENTSCHEIDUNGEN", terminal.Pasted[0], StringComparison.Ordinal);
+        Assert.False(File.Exists(tracking.DecisionsDoneFile));
+        await Task.Delay(500, cts.Token);
+        Assert.Single(terminal.Pasted);
+
+        // Act
+        WriteDecisions(tracking, "## D-001\n- policy: apply\n");
+        WriteDoneMarker(tracking);
+        await WaitForPasteAsync(terminal, 1, cts.Token);
+
+        // Assert
+        Assert.Contains("AUSFUEHRUNG", terminal.Pasted[1], StringComparison.Ordinal);
+        PublishSubtaskResult(tracking, "ST-001-alpha", "complete");
+        await run;
+    }
+
+    [Fact]
+    public async Task Preflight_DecisionsEditedDuringASubtask_DoNotHoldTheNextSubtask()
+    {
+        // Arrange
+        var tracking = ArrangeDecomposedSubtaskRun("ST-001-alpha", "ST-002-beta");
+        WriteDecisionsPrompt();
+        WriteDecisions(tracking, "## D-001\n- policy: apply\n");
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
         var (run, terminal, pause, _) = StartPreflightRun(tracking, cts.Token);
-        await WaitUntil(() => pause.IsPaused, cts.Token);
-        await Task.Delay(300, cts.Token);
-
-        // Assert
-        Assert.Empty(terminal.StartedSessions);
-
-        // Act - Play.
-        pause.Unpause();
         await WaitForPasteAsync(terminal, 0, cts.Token);
 
-        // Assert
-        Assert.Contains("AUSFUEHRUNG <ST-001-alpha>", terminal.Pasted[0], StringComparison.Ordinal);
-        AssertApprovalMatchesTheFiles(tracking, _paths.TaskName);
+        // Act - an autonomous decision is appended while alpha runs.
+        await File.AppendAllTextAsync(
+            DecisionsFile(tracking),
+            "\n## Autonome Entscheidungen\n\n## A-001\n- by: ST-001-alpha\n",
+            cts.Token);
         PublishSubtaskResult(tracking, "ST-001-alpha", "complete");
+        await WaitForPasteAsync(terminal, 1, cts.Token);
+
+        // Assert
+        Assert.Contains("AUSFUEHRUNG <ST-002-beta>", terminal.Pasted[1], StringComparison.Ordinal);
+        Assert.False(pause.IsPaused);
+        PublishSubtaskResult(tracking, "ST-002-beta", "complete");
         await run;
     }
 
     [Fact]
-    public async Task Preflight_HandWrittenDecisionsWithoutApproval_HoldsWithoutRegenerating()
+    public async Task Preflight_MarkerWithoutDecisions_EndsTheRunWithAConfigurationError()
     {
         // Arrange
-        const string HandWritten = "## D-001\n- policy: use-default\n- answer: von Hand\n";
         var tracking = ArrangeDecomposedSubtaskRun("ST-001-alpha");
         WriteDecisionsPrompt();
-        WriteDecisions(tracking, HandWritten);
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        var (run, terminal, _, _) = StartPreflightRun(tracking, cts.Token);
+        await WaitForPasteAsync(terminal, 0, cts.Token);
 
         // Act
-        var (run, terminal, pause, status) = StartPreflightRun(tracking, cts.Token);
-        await WaitUntil(() => pause.IsPaused, cts.Token);
-        await Task.Delay(300, cts.Token);
+        WriteDoneMarker(tracking);
 
         // Assert
-        Assert.Empty(terminal.StartedSessions);
-        Assert.Equal(HandWritten, await File.ReadAllTextAsync(DecisionsFile(tracking), cts.Token));
-        lock (status)
-        {
-            Assert.Contains(DecisionsAwaitApprovalMessage(tracking), status);
-        }
-
-        // Act - Play.
-        pause.Unpause();
-        await WaitForPasteAsync(terminal, 0, cts.Token);
-
-        // Assert
-        Assert.Contains("AUSFUEHRUNG <ST-001-alpha>", terminal.Pasted[0], StringComparison.Ordinal);
-        PublishSubtaskResult(tracking, "ST-001-alpha", "complete");
-        await run;
+        var error = await Assert.ThrowsAsync<SubtaskConfigurationException>(() => run);
+        Assert.Contains("wurde nicht erzeugt", error.Message, StringComparison.Ordinal);
+        Assert.Single(terminal.Pasted);
     }
 
     [Fact]
-    public async Task Preflight_ManualCompletionWhileHeldForApproval_EndsTheRunWithoutApproving()
+    public async Task Preflight_ManualCompletionDuringThePreflight_EndsTheRunWithoutASubtaskSession()
     {
         // Arrange
         var tracking = ArrangeDecomposedSubtaskRun("ST-001-alpha");
         WriteDecisionsPrompt();
-        WriteDecisions(tracking, "## D-001\n- policy: use-default\n");
         var signal = new ManualPhaseSignal();
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
         var (run, terminal, pause, _) = StartPreflightRun(tracking, cts.Token, signal);
-        await WaitUntil(() => pause.IsPaused, cts.Token);
+        await WaitForPasteAsync(terminal, 0, cts.Token);
 
         // Act
         signal.Signal();
 
         // Assert
         await run.WaitAsync(TimeSpan.FromSeconds(10), cts.Token);
-        Assert.Empty(terminal.StartedSessions);
-        Assert.False(File.Exists(ApprovalFile(tracking)));
+        Assert.Single(terminal.Pasted);
+        Assert.False(pause.IsPaused);
+        Assert.True(File.Exists(tracking.DecisionsPendingFile));
     }
 
     [Fact]
-    public async Task Preflight_AnApprovalWrittenIntoTheTaskFolder_IsIgnored()
+    public async Task Preflight_UndeletableStaleMarker_EndsTheRunBeforeAnySession()
     {
-        // Arrange - a perfect approval, but where an agent can write it.
+        // Arrange - decisions.md and the pending marker exist; the stale marker is read-only.
         var tracking = ArrangeDecomposedSubtaskRun("ST-001-alpha");
         WriteDecisionsPrompt();
-        WriteDecisions(tracking, "## D-001\n- policy: use-default\n");
-        WriteApproval(tracking, _paths.TaskName, TaskFolderApprovalFile(tracking));
+        const string decisions = "## D-001\n- policy: apply\n";
+        WriteDecisions(tracking, decisions);
+        await File.WriteAllTextAsync(tracking.DecisionsPendingFile, "pending", CancellationToken.None);
+        WriteDoneMarker(tracking);
+        File.SetAttributes(tracking.DecisionsDoneFile, FileAttributes.ReadOnly);
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+
+        try
+        {
+            // Act
+            var (run, terminal, _, _) = StartPreflightRun(tracking, cts.Token);
+            var error = await Assert.ThrowsAsync<SubtaskConfigurationException>(() => run);
+
+            // Assert
+            Assert.Contains("aus einem frueheren Lauf", error.Message, StringComparison.Ordinal);
+            Assert.Empty(terminal.Pasted);
+            Assert.Equal(decisions, await File.ReadAllTextAsync(DecisionsFile(tracking), cts.Token));
+            Assert.True(File.Exists(tracking.DecisionsPendingFile));
+        }
+        finally
+        {
+            File.SetAttributes(tracking.DecisionsDoneFile, FileAttributes.Normal);
+        }
+    }
+
+    [Fact]
+    public async Task Preflight_StallKilledWithoutMarker_EndsTheRunAndTheNextRunRepeatsThePreflight()
+    {
+        // Arrange - decisions.md and the pending marker exist, so the pre-flight runs.
+        var tracking = ArrangeDecomposedSubtaskRun("ST-001-alpha");
+        WriteDecisionsPrompt();
+        const string decisions = "## D-001\n- policy: apply\n";
+        WriteDecisions(tracking, decisions);
+        await File.WriteAllTextAsync(tracking.DecisionsPendingFile, "pending", CancellationToken.None);
+        var clock = new SteppedClock();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        var (run, terminal, _, _) = StartPreflightRun(tracking, cts.Token, stall: QuarterHourStall, clock: clock);
+        await WaitForPasteAsync(terminal, 0, cts.Token);
+        Assert.Contains("ENTSCHEIDUNGEN", terminal.Pasted[0], StringComparison.Ordinal);
+        terminal.BackdateOutput(TimeSpan.FromMinutes(16));
+        await WaitForPasteAsync(terminal, 1, cts.Token);
+
+        // Act - the nudge changed nothing: the second stall kills the session without a marker.
+        clock.Advance(TimeSpan.FromMinutes(16));
+
+        // Assert
+        var error = await Assert.ThrowsAsync<SubtaskConfigurationException>(() => run);
+        Assert.Contains("nicht geschrieben", error.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain(terminal.Pasted, paste => paste.Contains("AUSFUEHRUNG", StringComparison.Ordinal));
+        Assert.Equal(decisions, await File.ReadAllTextAsync(DecisionsFile(tracking), cts.Token));
+        Assert.True(File.Exists(tracking.DecisionsPendingFile));
+
+        // Act - the next run on the same task.
+        var (secondRun, secondTerminal, _, _) = StartPreflightRun(tracking, cts.Token);
+        await WaitForPasteAsync(secondTerminal, 0, cts.Token);
+
+        // Assert - the pre-flight is repeated, not skipped.
+        Assert.Contains("ENTSCHEIDUNGEN", secondTerminal.Pasted[0], StringComparison.Ordinal);
 
         // Act
-        var (run, terminal, pause, _) = StartPreflightRun(tracking, cts.Token);
-        await WaitUntil(() => pause.IsPaused, cts.Token);
-        await Task.Delay(300, cts.Token);
+        WriteDoneMarker(tracking);
+        await WaitForPasteAsync(secondTerminal, 1, cts.Token);
 
         // Assert
-        Assert.Empty(terminal.StartedSessions);
-
-        await cts.CancelAsync();
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run);
+        Assert.Contains("AUSFUEHRUNG <ST-001-alpha>", secondTerminal.Pasted[1], StringComparison.Ordinal);
+        PublishSubtaskResult(tracking, "ST-001-alpha", "complete");
+        await secondRun;
     }
 
     [Fact]
-    public async Task Preflight_DecisionsChangedWhileTheHoldWasShown_PlayApprovesNothingAndHoldsAgain()
+    public async Task Preflight_CancelledAfterDecomposition_IsRepeatedByTheNextRun()
     {
-        // Arrange
+        // Arrange - no index: the first run decomposes, then starts the pre-flight.
+        var tracking = new SubtaskPaths(CreateTrackingRepository(withTemplateMarker: true), _paths.TaskName);
+        WriteDecompositionPrompt();
+        WriteSubtaskRunPrompt();
+        WriteDecisionsPrompt();
+        WriteDescription(tracking, "ST-001-alpha", "Beschreibung ST-001-alpha");
+        using var firstCts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        var (run, terminal, _, _) = StartPreflightRun(tracking, firstCts.Token);
+        await WaitForPasteAsync(terminal, 0, firstCts.Token);
+        Assert.Contains("ZERLEGUNG", terminal.Pasted[0], StringComparison.Ordinal);
+        Assert.True(File.Exists(tracking.DecisionsPendingFile));
+        WriteDecisions(tracking, "## D-101\n- decision: aus der Zerlegung\n");
+        WriteIndex(tracking, "ST-001-alpha");
+        await WaitForPasteAsync(terminal, 1, firstCts.Token);
+        Assert.Contains("ENTSCHEIDUNGEN", terminal.Pasted[1], StringComparison.Ordinal);
+
+        // Act - the run is cancelled during the pre-flight.
+        await firstCts.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run);
+        Assert.True(File.Exists(tracking.DecisionsPendingFile));
+        using var secondCts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        var (secondRun, secondTerminal, _, _) = StartPreflightRun(tracking, secondCts.Token);
+        await WaitForPasteAsync(secondTerminal, 0, secondCts.Token);
+
+        // Assert - index and decisions.md exist, yet the pre-flight is repeated.
+        Assert.Contains("ENTSCHEIDUNGEN", secondTerminal.Pasted[0], StringComparison.Ordinal);
+        Assert.DoesNotContain("AUSFUEHRUNG", secondTerminal.Pasted[0], StringComparison.Ordinal);
+
+        await secondCts.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => secondRun);
+    }
+
+    [Fact]
+    public async Task Preflight_PendingMarkerCannotBeWritten_EndsTheRunBeforeAnySession()
+    {
+        // Arrange - a decomposed index and no decisions.md, so the pre-flight must run; a directory
+        // where the pending marker belongs makes writing that file fail.
         var tracking = ArrangeDecomposedSubtaskRun("ST-001-alpha");
         WriteDecisionsPrompt();
-        WriteDecisions(tracking, "## D-001\n- policy: use-default\n");
-        var shown = DecisionsAwaitApprovalMessage(tracking);
+        Directory.CreateDirectory(tracking.DecisionsPendingFile);
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
-        var (run, terminal, pause, status) = StartPreflightRun(tracking, cts.Token);
-        await WaitUntil(() => pause.IsPaused, cts.Token);
-        lock (status)
-        {
-            Assert.Contains(shown, status);
-        }
+        var (run, terminal, _, _) = StartPreflightRun(tracking, cts.Token);
 
-        // Act - decisions.md changes after the user saw it, then Play.
-        WriteDecisions(tracking, "## D-001\n- policy: fail\n");
-        pause.Unpause();
-        await WaitUntil(
-            () =>
-            {
-                lock (status)
-                {
-                    return status.Any(message => message?.StartsWith("decisions.md wurde geändert – erneut prüfen", StringComparison.Ordinal) == true);
-                }
-            },
-            cts.Token);
-        await WaitUntil(() => pause.IsPaused, cts.Token);
-
-        // Assert - nothing approved, no session; the new hold names the new hash.
-        Assert.False(File.Exists(ApprovalFile(tracking)));
-        Assert.Empty(terminal.StartedSessions);
-        lock (status)
-        {
-            Assert.Contains(status, message => message?.Contains(DecisionsAwaitApprovalMessage(tracking), StringComparison.Ordinal) == true);
-        }
-
-        // Act - Play on the version now shown approves it.
-        pause.Unpause();
-        await WaitForPasteAsync(terminal, 0, cts.Token);
+        // Act
+        var error = await Assert.ThrowsAsync<SubtaskConfigurationException>(() => run);
 
         // Assert
-        AssertApprovalMatchesTheFiles(tracking, _paths.TaskName);
-        PublishSubtaskResult(tracking, "ST-001-alpha", "complete");
-        await run;
+        Assert.Contains("konnte nicht geschrieben werden", error.Message, StringComparison.Ordinal);
+        Assert.Empty(terminal.Pasted);
     }
 
     // --- Review findings: confirmed stops, the gate and desktop jobs next to live sessions -----
@@ -6455,7 +6881,7 @@ public sealed class WorkflowOrchestratorTests : IDisposable
         terminal.ReadyGate.SetResult();
         var clock = new SteppedClock();
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
-        var run = CreateUnattendedOrchestrator(QuarterHourStall, clock, requireDecisionApproval: false)
+        var run = CreateUnattendedOrchestrator(QuarterHourStall, clock, runDecisionPreflight: false)
             .RunAsync(CreateSubtaskRequest(terminal, new ManualPhaseSignal(), tracking.WorkflowDirectory), cts.Token);
         await WaitForPasteAsync(terminal, 0, cts.Token);
         terminal.BackdateOutput(TimeSpan.FromMinutes(16));

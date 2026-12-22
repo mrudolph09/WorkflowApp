@@ -29,6 +29,7 @@ public sealed class PromptVariablesTests
         "spec_path",
         "plan_path",
         "review_path",
+        "review_resolution_path",
         "simplified_path",
         "done_path",
     ];
@@ -39,6 +40,7 @@ public sealed class PromptVariablesTests
         "done_path",
         "plan_path",
         "review_path",
+        "review_resolution_path",
         "simplified_path",
         "spec_path",
         "subtask_path",
@@ -55,6 +57,7 @@ public sealed class PromptVariablesTests
         "done_path",
         "plan_path",
         "review_path",
+        "review_resolution_path",
         "simplified_path",
         "spec_path",
         "subtask",
@@ -263,6 +266,73 @@ public sealed class PromptVariablesTests
             () => PromptVariables.ForSubtaskRun(Paths(), TaskDescription, Tracking(), "  ", SubtaskBody));
     }
 
+    // --- Layer 4: the challenge prompts extend the base set with their four report tokens. ---
+
+    private static readonly string[] ChallengeReportTokenNames =
+    [
+        "reconstruction_path",
+        "attack_path",
+        "refutation_path",
+        "resolution_path",
+    ];
+
+    [Fact]
+    public void ChallengeNames_IsKnownNamesPlusTheFourReportTokens()
+    {
+        // Arrange
+        var expected = Sorted(BaseTokenNames.Concat(ChallengeReportTokenNames));
+
+        // Act
+        var actual = Sorted(PromptVariables.ChallengeNames);
+
+        // Assert
+        Assert.Equal(expected, actual);
+    }
+
+    [Fact]
+    public void KnownNames_DoesNotContainAChallengeToken()
+    {
+        // Arrange
+        var known = PromptVariables.KnownNames;
+
+        // Act
+        var leaked = ChallengeReportTokenNames.Where(known.Contains).ToList();
+
+        // Assert - a Review prompt using {attack_path} must fail validation and rendering.
+        Assert.Empty(leaked);
+    }
+
+    [Fact]
+    public void ForChallenge_CoversEveryChallengeName()
+    {
+        // Arrange
+        var paths = new TaskPaths(@"C:\w", "T");
+
+        // Act
+        var variables = PromptVariables.ForChallenge(paths, TaskDescription);
+
+        // Assert
+        Assert.Equal(Sorted(PromptVariables.ChallengeNames), Sorted(variables.Keys));
+        Assert.Equal("./T/T-challenge-1-reconstruction.md", variables["reconstruction_path"]);
+        Assert.Equal("./T/T-challenge-2-attack.md", variables["attack_path"]);
+        Assert.Equal("./T/T-challenge-3-refutation.md", variables["refutation_path"]);
+        Assert.Equal("./T/T-challenge-4-resolution.md", variables["resolution_path"]);
+    }
+
+    [Fact]
+    public void ForChallenge_KeepsEveryBaseEntryUnchanged()
+    {
+        // Arrange
+        var baseline = PromptVariables.For(Paths(), TaskDescription);
+
+        // Act
+        var variables = PromptVariables.ForChallenge(Paths(), TaskDescription);
+
+        // Assert
+        Assert.All(baseline, pair => Assert.Equal(pair.Value, variables[pair.Key]));
+        Assert.Equal(baseline.Count + 4, variables.Count);
+    }
+
     // --- The regression pin: the four existing phase prompts render exactly as before. -------
 
     /// <summary>
@@ -280,6 +350,7 @@ public sealed class PromptVariablesTests
             ("spec_path", "./alpha-task/alpha-task_spec.md"),
             ("plan_path", "./alpha-task/alpha-task_plan.md"),
             ("review_path", "./alpha-task/alpha-task-review.md"),
+            ("review_resolution_path", "./alpha-task/alpha-task-review-resolution.md"),
             ("simplified_path", "./alpha-task/alpha-task-simplified.md"),
             ("done_path", "./alpha-task/alpha-task-done.md"),
         };

@@ -157,8 +157,8 @@ public sealed class TaskTabPauseTests : IDisposable
     [Fact]
     public void ARunThatPausesTheGate_OffersPlay()
     {
-        // Arrange - the decision pre-flight (B7) holds a run for approval by pausing the gate from
-        // code; the user approves with Play, so the button has to appear.
+        // Arrange - a run (or the user) pauses the gate from
+        // code; the user resumes with Play, so the button has to appear.
         var orchestrator = new CapturingOrchestrator();
         using var vm = Create(orchestrator);
         MakeStartable(vm);

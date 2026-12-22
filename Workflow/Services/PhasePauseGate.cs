@@ -32,8 +32,7 @@ public sealed class PhasePauseGate
 
     /// <summary>
     /// Raised when <see cref="Pause"/> closes an open gate, on the caller's thread and outside the
-    /// lock. A run pauses the gate itself to hold for the user's approval of its decisions (B7), so
-    /// the tab listens here to show Play; pausing a paused gate raises nothing.
+    /// lock. A run can pause the gate itself, so the tab listens here to show Play; pausing a paused gate raises nothing.
     /// </summary>
     public event EventHandler? Paused;
 

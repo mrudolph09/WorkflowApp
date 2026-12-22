@@ -53,7 +53,7 @@ public static class PhaseReconciliation
 {
     /// <summary>
     /// Demotes every phase whose recorded completion is no longer backed by its artefacts - and
-    /// every phase after it - to <see cref="PhaseStatus.Pending"/>, then promotes, in catalogue
+    /// every phase after it - to <see cref="PhaseStatus.Pending"/>, then promotes, in pipeline
     /// order, every phase whose completion condition already holds on disk.
     /// </summary>
     /// <param name="paths">The task's path set, used to locate the artefacts.</param>
@@ -120,7 +120,7 @@ public static class PhaseReconciliation
     }
 
     /// <summary>
-    /// Walks the phases in catalogue order and promotes each one that is not completed but whose
+    /// Walks the phases in pipeline order and promotes each one that is not completed but whose
     /// completion condition holds on disk, stopping at the first that cannot be proven. A simplifier
     /// without its report is passed as skipped when the review behind it is already done.
     /// </summary>
@@ -207,8 +207,9 @@ public static class PhaseReconciliation
     /// <returns>True when the phase may be promoted.</returns>
     /// <remarks>
     /// Each rule is the one the phase's live watcher applies, so a resume and a live run agree on
-    /// what "done" means. ResolveReview leaves no artefact of its own; its AllContentChanged rule becomes
-    /// "spec and plan both rewritten after the review". The subtask rule has no single timestamp,
+    /// what "done" means. ResolveReview requires its final report, at least as recent as the review
+    /// and the preceding completion baseline. Each challenge phase, the Resolvement included,
+    /// is proven by its own report alone. The subtask rule has no single timestamp,
     /// so <paramref name="since"/> stays null there - nothing uses implementation as a baseline.
     /// </remarks>
     private static bool TrySatisfiedSince(
@@ -229,19 +230,24 @@ public static class PhaseReconciliation
             WorkflowPhase.Specification => NotBefore(Latest(WrittenUtc(paths.SpecAbsolute), WrittenUtc(paths.PlanAbsolute)), baseline),
             WorkflowPhase.Simplifier => NotBefore(WrittenUtc(paths.SimplifiedAbsolute), baseline),
             WorkflowPhase.Review => NotBefore(WrittenUtc(paths.ReviewAbsolute), baseline),
-            WorkflowPhase.ResolveReview => RevisedAfterReview(paths, baseline),
+            WorkflowPhase.ResolveReview => ResolutionAfterReview(paths, baseline),
             WorkflowPhase.Implementation => NotBefore(WrittenUtc(paths.DoneAbsolute), baseline),
+            WorkflowPhase.Reconstruction => NotBefore(WrittenUtc(paths.ReconstructionAbsolute), baseline),
+            WorkflowPhase.Attack => NotBefore(WrittenUtc(paths.AttackAbsolute), baseline),
+            WorkflowPhase.Refutation => NotBefore(WrittenUtc(paths.RefutationAbsolute), baseline),
+            WorkflowPhase.ChallengeResolution => NotBefore(WrittenUtc(paths.ResolutionAbsolute), baseline),
+            WorkflowPhase.ChallengeSimplifier => NotBefore(WrittenUtc(paths.SimplifiedAbsolute), baseline),
             _ => null,
         };
 
         return since is not null;
     }
 
-    /// <summary>Applies Review umsetzen's rule: spec and plan were both written after the review.</summary>
+    /// <summary>Applies Review umsetzen's rule: a final resolution report was published after the review.</summary>
     /// <param name="paths">The task's path set.</param>
     /// <param name="baseline">When the review phase completed, or null when that is unknown.</param>
-    /// <returns>The later of the two rewrites, or null when either one predates the review.</returns>
-    private static DateTimeOffset? RevisedAfterReview(TaskPaths paths, DateTimeOffset? baseline)
+    /// <returns>The report timestamp, or null when the report is absent, empty or stale.</returns>
+    private static DateTimeOffset? ResolutionAfterReview(TaskPaths paths, DateTimeOffset? baseline)
     {
         var review = WrittenUtc(paths.ReviewAbsolute);
         if (review is null)
@@ -250,10 +256,7 @@ public static class PhaseReconciliation
         }
 
         var reviewed = baseline is { } completed && completed > review.Value ? completed : review.Value;
-        var spec = WrittenUtc(paths.SpecAbsolute);
-        var plan = WrittenUtc(paths.PlanAbsolute);
-
-        return spec > reviewed && plan > reviewed ? Latest(spec, plan) : null;
+        return NotBefore(WrittenUtc(paths.ReviewResolutionAbsolute), reviewed);
     }
 
     private static DateTimeOffset? NotBefore(DateTimeOffset? written, DateTimeOffset? baseline) =>
@@ -294,7 +297,7 @@ public static class PhaseReconciliation
         }
     }
 
-    /// <summary>The first phase in catalogue order that is neither completed nor skipped.</summary>
+    /// <summary>The first phase in pipeline order that is neither completed nor skipped.</summary>
     /// <param name="state">The journal, already reconciled.</param>
     /// <returns>That phase, or null when every phase is done.</returns>
     public static WorkflowPhase? FirstIncomplete(TaskState state)
@@ -408,14 +411,19 @@ public static class PhaseReconciliation
         }
     }
 
-    // ResolveReview is never demoted: its completion is baseline-relative and leaves no trace on
-    // disk, so the journal is the only evidence there is.
+    // Recorded ResolveReview completion stays authoritative, including legacy journals and
+    // manual overrides from before the dedicated resolution report existed.
     private static bool ArtefactsPresent(TaskPaths paths, TaskState state, WorkflowPhase phase) => phase switch
     {
         WorkflowPhase.Specification => NonEmpty(paths.SpecAbsolute) && NonEmpty(paths.PlanAbsolute),
         WorkflowPhase.Simplifier => NonEmpty(paths.SimplifiedAbsolute),
         WorkflowPhase.Review => NonEmpty(paths.ReviewAbsolute),
         WorkflowPhase.Implementation => ImplementationPresent(paths, state),
+        WorkflowPhase.Reconstruction => NonEmpty(paths.ReconstructionAbsolute),
+        WorkflowPhase.Attack => NonEmpty(paths.AttackAbsolute),
+        WorkflowPhase.Refutation => NonEmpty(paths.RefutationAbsolute),
+        WorkflowPhase.ChallengeResolution => NonEmpty(paths.ResolutionAbsolute),
+        WorkflowPhase.ChallengeSimplifier => NonEmpty(paths.SimplifiedAbsolute),
         _ => true,
     };
 

@@ -25,7 +25,8 @@ namespace Workflow.Services;
 /// </para>
 /// <para>
 /// The phase entries are derived from <see cref="PhaseCatalog.All"/> rather than repeated, so
-/// a newly added phase cannot ship an uncatalogued prompt file.
+/// a newly added phase cannot ship an uncatalogued prompt file. The five Challenge phases get
+/// <see cref="PromptVariables.ChallengeNames"/>, every other phase <see cref="PromptVariables.KnownNames"/>.
 /// </para>
 /// </remarks>
 public static class PromptTemplateCatalog
@@ -44,7 +45,9 @@ public static class PromptTemplateCatalog
 
         foreach (var definition in PhaseCatalog.All)
         {
-            catalog[definition.PromptFile] = PromptVariables.KnownNames;
+            catalog[definition.PromptFile] = PhasePipeline.IsChallengePhase(definition.Phase)
+                ? PromptVariables.ChallengeNames
+                : PromptVariables.KnownNames;
         }
 
         catalog["create_subtasks.md"] = PromptVariables.SubtaskCreationNames;

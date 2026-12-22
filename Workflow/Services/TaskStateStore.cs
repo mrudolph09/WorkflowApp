@@ -52,6 +52,9 @@ public sealed class TaskStateStore : ITaskStateStore
                 return null;
             }
 
+            // Parsed before the phases: the mode decides which pipeline they are normalised to.
+            var mode = ParseMode(dto.ReviewMode);
+
             return new TaskState
             {
                 // A journal written before the version field existed reads as 0; treat it as this
@@ -68,7 +71,8 @@ public sealed class TaskStateStore : ITaskStateStore
                 SubtasksEnabled = dto.SubtasksEnabled,
                 WorkflowDirectory = dto.WorkflowDirectory,
                 ImplementationCompletedManually = dto.ImplementationCompletedManually,
-                Phases = Normalise(dto.Phases?.Select(ToPhaseState)),
+                ReviewMode = mode,
+                Phases = Normalise(dto.Phases?.Select(ToPhaseState), mode),
             };
         }
         catch (JsonException)
@@ -139,10 +143,11 @@ public sealed class TaskStateStore : ITaskStateStore
         ArgumentNullException.ThrowIfNull(paths);
 
         var state = TryLoad(paths) ?? CreateEmpty();
-        var index = (int)phase;
+        var index = IndexOf(state, phase);
 
-        if (index < 0 || index >= state.Phases.Count)
+        if (index < 0)
         {
+            // Not a phase of this journal's pipeline: nothing to record.
             return;
         }
 
@@ -176,11 +181,11 @@ public sealed class TaskStateStore : ITaskStateStore
 
         foreach (var phase in phases)
         {
-            var index = (int)phase;
+            var index = IndexOf(state, phase);
 
             // Judged by the status just read, never by an earlier snapshot: a Review another writer
             // recorded Completed before this read stays Completed (spec 8.4, F24).
-            if (index < 0 || index >= state.Phases.Count || IsDone(state, phase))
+            if (index < 0 || IsDone(state, phase))
             {
                 continue;
             }
@@ -213,7 +218,7 @@ public sealed class TaskStateStore : ITaskStateStore
             return;
         }
 
-        state.Phases = Normalise(phases);
+        state.Phases = Normalise(phases, state.ReviewMode);
         Save(paths, state, stampUpdated: false);
     }
 
@@ -246,6 +251,19 @@ public sealed class TaskStateStore : ITaskStateStore
     }
 
     /// <inheritdoc />
+    public void SaveReviewMode(TaskPaths paths, ReviewMode mode)
+    {
+        ArgumentNullException.ThrowIfNull(paths);
+
+        // Read-modify-write like SaveSubtaskSettings: every other field is carried across untouched,
+        // and the phases shared by both pipelines keep their status and stamp.
+        var state = TryLoad(paths) ?? CreateEmpty();
+        state.ReviewMode = mode;
+        state.Phases = Normalise(state.Phases, mode);
+        Save(paths, state);
+    }
+
+    /// <inheritdoc />
     public void SetImplementationCompletedManually(TaskPaths paths, bool completedManually)
     {
         ArgumentNullException.ThrowIfNull(paths);
@@ -261,22 +279,45 @@ public sealed class TaskStateStore : ITaskStateStore
         Save(paths, state);
     }
 
-    // Range-checked: an undefined phase value is never done, so it fails the proof instead of throwing.
+    // A phase outside the journal's pipeline is never done, so it fails the proof instead of throwing.
     private static bool IsDone(TaskState state, WorkflowPhase phase)
     {
-        var index = (int)phase;
-        return index >= 0 && index < state.Phases.Count && PhaseReconciliation.IsDone(state.Phases[index].Status);
+        var index = IndexOf(state, phase);
+        return index >= 0 && PhaseReconciliation.IsDone(state.Phases[index].Status);
     }
+
+    // The journal holds only its mode's pipeline, so an entry's position says nothing about its
+    // phase: entries are found by phase. -1 when the phase is not in this journal.
+    private static int IndexOf(TaskState state, WorkflowPhase phase)
+    {
+        for (var i = 0; i < state.Phases.Count; i++)
+        {
+            if (state.Phases[i].Phase == phase)
+            {
+                return i;
+            }
+        }
+
+        return -1;
+    }
+
+    // Only the exact names are accepted (WF_CHALLENGE D13). Not the generic enum parser: it accepts
+    // numeric strings and composites such as "Review, Challenge", which parses to the defined value
+    // Challenge. Absent, empty or anything else reads as Review - the mode of every older journal.
+    private static ReviewMode ParseMode(string? value) =>
+        string.Equals(value, nameof(ReviewMode.Challenge), StringComparison.OrdinalIgnoreCase)
+            ? ReviewMode.Challenge
+            : ReviewMode.Review;
 
     private static TaskState CreateEmpty() => new()
     {
         CreatedUtc = DateTimeOffset.UtcNow,
-        Phases = Normalise([]),
+        Phases = Normalise([], ReviewMode.Review),
     };
 
     // One journal entry, as it appears on disk. Enum.TryParse also accepts a NUMERIC string, so
-    // every parse is followed by Enum.IsDefined - otherwise "phase": "7" would sail through as
-    // (WorkflowPhase)7 and blow up the (int)-indexed callers downstream.
+    // every parse is followed by Enum.IsDefined - otherwise "phase": "7" would sail through as an
+    // undefined (WorkflowPhase)7 that no pipeline and no catalogue lookup knows.
     private static TaskPhaseState? ToPhaseState(TaskPhaseStateDto? entry)
     {
         if (entry is null
@@ -292,10 +333,11 @@ public sealed class TaskStateStore : ITaskStateStore
         return new TaskPhaseState(phase, status, entry.CompletedUtc);
     }
 
-    // A journal may be hand-edited, truncated, or written by an older build. Everything
-    // downstream indexes Phases by (int)WorkflowPhase, so the array is rebuilt to exactly the
-    // catalogue phases in order before anyone sees it.
-    private static Collection<TaskPhaseState> Normalise(IEnumerable<TaskPhaseState?>? existing)
+    // A journal may be hand-edited, truncated, or written by an older build. Everything downstream
+    // walks Phases in pipeline order, so the array is rebuilt to exactly the phases of the mode's
+    // pipeline, in that order, before anyone sees it: an existing entry is kept, a missing one
+    // starts Pending, and an entry of a phase outside that pipeline (the other mode's) is dropped.
+    private static Collection<TaskPhaseState> Normalise(IEnumerable<TaskPhaseState?>? existing, ReviewMode mode)
     {
         var byPhase = new Dictionary<WorkflowPhase, TaskPhaseState>();
 
@@ -309,11 +351,11 @@ public sealed class TaskStateStore : ITaskStateStore
 
         var result = new Collection<TaskPhaseState>();
 
-        foreach (var definition in PhaseCatalog.All)
+        foreach (var phase in PhasePipeline.For(mode))
         {
-            result.Add(byPhase.TryGetValue(definition.Phase, out var found)
+            result.Add(byPhase.TryGetValue(phase, out var found)
                 ? found
-                : new TaskPhaseState(definition.Phase, PhaseStatus.Pending, null));
+                : new TaskPhaseState(phase, PhaseStatus.Pending, null));
         }
 
         return result;
@@ -390,6 +432,9 @@ public sealed class TaskStateStore : ITaskStateStore
         public string? WorkflowDirectory { get; set; }
 
         public bool ImplementationCompletedManually { get; set; }
+
+        // A string, not the enum: parsed by exact name in ParseMode (WF_CHALLENGE D13).
+        public string? ReviewMode { get; set; }
 
         public List<TaskPhaseStateDto?>? Phases { get; set; }
     }

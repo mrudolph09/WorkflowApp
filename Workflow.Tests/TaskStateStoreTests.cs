@@ -211,7 +211,7 @@ public sealed class TaskStateStoreTests : IDisposable
 
         _store.ReplacePhases(
             _paths,
-            [.. PhaseCatalog.All.Select(d => new TaskPhaseState(d.Phase, PhaseStatus.Pending, null))]);
+            [.. PhasePipeline.For(ReviewMode.Review).Select(p => new TaskPhaseState(p, PhaseStatus.Pending, null))]);
 
         var after = _store.TryLoad(_paths)!;
 
@@ -229,7 +229,7 @@ public sealed class TaskStateStoreTests : IDisposable
     {
         _store.ReplacePhases(
             _paths,
-            [.. PhaseCatalog.All.Select(d => new TaskPhaseState(d.Phase, PhaseStatus.Pending, null))]);
+            [.. PhasePipeline.For(ReviewMode.Review).Select(p => new TaskPhaseState(p, PhaseStatus.Pending, null))]);
 
         Assert.False(File.Exists(_paths.StateAbsolute));
     }
@@ -794,5 +794,248 @@ public sealed class TaskStateStoreTests : IDisposable
         Assert.Equal(
             new DateTimeOffset(2026, 9, 14, 10, 0, 0, TimeSpan.Zero),
             state.Phases[(int)WorkflowPhase.Review].CompletedUtc);
+    }
+
+    [Fact]
+    public void TryLoad_JournalWithoutReviewMode_LoadsAsReviewWithFivePhases()
+    {
+        // Arrange - a journal written before the reviewMode field existed (WF_CHALLENGE spec 6.3, AC5).
+        File.WriteAllText(_paths.StateAbsolute, """
+        {
+          "version": 1,
+          "taskDescription": "alt",
+          "phases": [
+            { "phase": "Specification", "status": "Completed", "completedUtc": "2026-09-14T09:00:00Z" },
+            { "phase": "Simplifier",    "status": "Completed", "completedUtc": "2026-09-14T10:00:00Z" }
+          ]
+        }
+        """);
+
+        // Act
+        var state = _store.TryLoad(_paths);
+
+        // Assert
+        Assert.NotNull(state);
+        Assert.Equal(ReviewMode.Review, state.ReviewMode);
+        Assert.Equal(PhasePipeline.For(ReviewMode.Review), state.Phases.Select(p => p.Phase));
+        Assert.Equal(PhaseStatus.Completed, state.Phases.Single(p => p.Phase == WorkflowPhase.Simplifier).Status);
+    }
+
+    [Fact]
+    public void SaveReviewMode_Challenge_RoundTripsWithSevenPhasesInPipelineOrder()
+    {
+        // Arrange
+        _store.SaveDescription(_paths, "d");
+
+        // Act
+        _store.SaveReviewMode(_paths, ReviewMode.Challenge);
+
+        // Assert
+        Assert.Contains("\"reviewMode\": \"Challenge\"", File.ReadAllText(_paths.StateAbsolute), StringComparison.Ordinal);
+        var state = _store.TryLoad(_paths);
+        Assert.NotNull(state);
+        Assert.Equal(ReviewMode.Challenge, state.ReviewMode);
+        Assert.Equal(7, state.Phases.Count);
+        Assert.Equal(PhasePipeline.For(ReviewMode.Challenge), state.Phases.Select(p => p.Phase));
+        Assert.All(state.Phases, p => Assert.Equal(PhaseStatus.Pending, p.Status));
+    }
+
+    [Fact]
+    public void SaveReviewMode_CarriesSpecificationAndDropsTheOtherPipelinesEntries()
+    {
+        // Arrange
+        File.WriteAllText(_paths.StateAbsolute, """
+        {
+          "version": 1,
+          "taskDescription": "d",
+          "phases": [
+            { "phase": "Specification", "status": "Completed", "completedUtc": "2026-09-14T09:00:00Z" },
+            { "phase": "Simplifier",    "status": "Completed", "completedUtc": "2026-09-14T10:00:00Z" }
+          ]
+        }
+        """);
+
+        // Act
+        _store.SaveReviewMode(_paths, ReviewMode.Challenge);
+
+        // Assert
+        var state = _store.TryLoad(_paths);
+        Assert.NotNull(state);
+        var specification = state.Phases.Single(p => p.Phase == WorkflowPhase.Specification);
+        Assert.Equal(PhaseStatus.Completed, specification.Status);
+        Assert.Equal(new DateTimeOffset(2026, 9, 14, 9, 0, 0, TimeSpan.Zero), specification.CompletedUtc);
+        Assert.DoesNotContain(state.Phases, p => p.Phase == WorkflowPhase.Simplifier);
+        Assert.Equal(PhaseStatus.Pending, state.Phases.Single(p => p.Phase == WorkflowPhase.Reconstruction).Status);
+    }
+
+    [Fact]
+    public void SaveReviewMode_LeavesDescriptionDismissedAndSubtaskSettingsAlone()
+    {
+        // Arrange
+        _store.SaveDescription(_paths, "eine Beschreibung");
+        _store.SaveSubtaskSettings(_paths, enabled: true, @"C:\wf");
+        _store.SetImplementationCompletedManually(_paths, completedManually: true);
+        _store.SetDismissed(_paths, dismissed: true);
+
+        // Act
+        _store.SaveReviewMode(_paths, ReviewMode.Challenge);
+
+        // Assert
+        var state = _store.TryLoad(_paths);
+        Assert.NotNull(state);
+        Assert.Equal("eine Beschreibung", state.TaskDescription);
+        Assert.True(state.Dismissed);
+        Assert.True(state.SubtasksEnabled);
+        Assert.Equal(@"C:\wf", state.WorkflowDirectory);
+        Assert.True(state.ImplementationCompletedManually);
+        Assert.Equal(ReviewMode.Challenge, state.ReviewMode);
+    }
+
+    [Fact]
+    public void SaveReviewMode_WithoutJournal_CreatesItInThatMode()
+    {
+        // Act
+        _store.SaveReviewMode(_paths, ReviewMode.Challenge);
+
+        // Assert
+        var state = _store.TryLoad(_paths);
+        Assert.NotNull(state);
+        Assert.Equal(ReviewMode.Challenge, state.ReviewMode);
+        Assert.Equal(PhasePipeline.For(ReviewMode.Challenge), state.Phases.Select(p => p.Phase));
+    }
+
+    [Theory]
+    [InlineData("Review, Challenge")]
+    [InlineData("1")]
+    [InlineData("7")]
+    [InlineData("Nonsense")]
+    [InlineData("")]
+    [InlineData(null)]
+    public void TryLoad_ReviewModeIsNotAnExactName_LoadsAsReviewAndKeepsTheReviewEntries(string? reviewMode)
+    {
+        // Arrange - null leaves the field out entirely (WF_CHALLENGE D13).
+        var field = reviewMode is null ? string.Empty : $"\"reviewMode\": \"{reviewMode}\",";
+        File.WriteAllText(_paths.StateAbsolute, $$"""
+        {
+          "version": 1,
+          {{field}}
+          "taskDescription": "d",
+          "phases": [
+            { "phase": "Specification", "status": "Completed", "completedUtc": "2026-09-14T09:00:00Z" },
+            { "phase": "Simplifier",    "status": "Completed", "completedUtc": "2026-09-14T10:00:00Z" }
+          ]
+        }
+        """);
+
+        // Act
+        var state = _store.TryLoad(_paths);
+
+        // Assert
+        Assert.NotNull(state);
+        Assert.Equal(ReviewMode.Review, state.ReviewMode);
+        Assert.Equal(PhasePipeline.For(ReviewMode.Review), state.Phases.Select(p => p.Phase));
+        Assert.Equal(PhaseStatus.Completed, state.Phases.Single(p => p.Phase == WorkflowPhase.Simplifier).Status);
+    }
+
+    [Fact]
+    public void TryLoad_ReviewModeLowerCaseChallenge_LoadsAsChallenge()
+    {
+        // Arrange - the Simplifier entry belongs to the other pipeline and is dropped (spec 8).
+        File.WriteAllText(_paths.StateAbsolute, """
+        {
+          "version": 1,
+          "reviewMode": "challenge",
+          "taskDescription": "d",
+          "phases": [
+            { "phase": "Specification", "status": "Completed", "completedUtc": "2026-09-14T09:00:00Z" },
+            { "phase": "Simplifier",    "status": "Completed", "completedUtc": "2026-09-14T10:00:00Z" },
+            { "phase": "Attack",        "status": "Completed", "completedUtc": "2026-09-14T11:00:00Z" }
+          ]
+        }
+        """);
+
+        // Act
+        var state = _store.TryLoad(_paths);
+
+        // Assert
+        Assert.NotNull(state);
+        Assert.Equal(ReviewMode.Challenge, state.ReviewMode);
+        Assert.Equal(PhasePipeline.For(ReviewMode.Challenge), state.Phases.Select(p => p.Phase));
+        Assert.Equal(PhaseStatus.Completed, state.Phases.Single(p => p.Phase == WorkflowPhase.Attack).Status);
+        Assert.DoesNotContain(state.Phases, p => p.Phase == WorkflowPhase.Simplifier);
+    }
+
+    [Fact]
+    public void RecordPhase_ChallengePhaseInChallengeJournal_IsRecorded()
+    {
+        // Arrange
+        _store.SaveReviewMode(_paths, ReviewMode.Challenge);
+
+        // Act
+        _store.RecordPhase(_paths, WorkflowPhase.Attack, PhaseStatus.Completed);
+
+        // Assert
+        var attack = _store.TryLoad(_paths)!.Phases.Single(p => p.Phase == WorkflowPhase.Attack);
+        Assert.Equal(PhaseStatus.Completed, attack.Status);
+        Assert.NotNull(attack.CompletedUtc);
+    }
+
+    [Fact]
+    public void RecordPhase_PhaseOutsideTheJournalsPipeline_ChangesNothing()
+    {
+        // Arrange
+        _store.SaveDescription(_paths, "d");
+        var before = File.ReadAllText(_paths.StateAbsolute);
+
+        // Act
+        _store.RecordPhase(_paths, WorkflowPhase.Attack, PhaseStatus.Completed);
+
+        // Assert
+        Assert.Equal(before, File.ReadAllText(_paths.StateAbsolute));
+        Assert.Equal(PhasePipeline.For(ReviewMode.Review), _store.TryLoad(_paths)!.Phases.Select(p => p.Phase));
+    }
+
+    [Fact]
+    public void TrySkipPhases_ChallengeSkippable_SkipsAllFive()
+    {
+        // Arrange
+        _store.SaveReviewMode(_paths, ReviewMode.Challenge);
+        var skippable = PhasePipeline.Skippable(ReviewMode.Challenge);
+
+        // Act
+        var state = _store.TrySkipPhases(_paths, skippable);
+
+        // Assert
+        Assert.NotNull(state);
+        Assert.Equal(5, skippable.Count);
+        Assert.All(skippable, phase => Assert.Equal(PhaseStatus.Skipped, state.Phases.Single(p => p.Phase == phase).Status));
+        Assert.Equal(PhaseStatus.Pending, state.Phases.Single(p => p.Phase == WorkflowPhase.Specification).Status);
+        Assert.Equal(PhaseStatus.Pending, state.Phases.Single(p => p.Phase == WorkflowPhase.Implementation).Status);
+    }
+
+    [Fact]
+    public void ReplacePhases_ChallengeJournal_NormalisesToTheChallengePipeline()
+    {
+        // Arrange
+        _store.SaveReviewMode(_paths, ReviewMode.Challenge);
+        var stamp = new DateTimeOffset(2026, 9, 14, 9, 0, 0, TimeSpan.Zero);
+        TaskPhaseState[] phases =
+        [
+            new(WorkflowPhase.Simplifier, PhaseStatus.Completed, stamp),
+            new(WorkflowPhase.Attack, PhaseStatus.Completed, stamp),
+            new(WorkflowPhase.Specification, PhaseStatus.Completed, stamp),
+        ];
+
+        // Act
+        _store.ReplacePhases(_paths, phases);
+
+        // Assert
+        var state = _store.TryLoad(_paths);
+        Assert.NotNull(state);
+        Assert.Equal(ReviewMode.Challenge, state.ReviewMode);
+        Assert.Equal(PhasePipeline.For(ReviewMode.Challenge), state.Phases.Select(p => p.Phase));
+        Assert.Equal(PhaseStatus.Completed, state.Phases.Single(p => p.Phase == WorkflowPhase.Specification).Status);
+        Assert.Equal(PhaseStatus.Completed, state.Phases.Single(p => p.Phase == WorkflowPhase.Attack).Status);
+        Assert.Equal(PhaseStatus.Pending, state.Phases.Single(p => p.Phase == WorkflowPhase.Reconstruction).Status);
     }
 }

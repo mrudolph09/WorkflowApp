@@ -174,6 +174,7 @@ public sealed class TaskFolderService : ITaskFolderService
             paths.SpecAbsolute,
             paths.PlanAbsolute,
             paths.ReviewAbsolute,
+            paths.ReviewResolutionAbsolute,
             paths.DoneAbsolute,
         };
 

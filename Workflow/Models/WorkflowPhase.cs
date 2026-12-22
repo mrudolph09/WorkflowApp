@@ -1,8 +1,10 @@
 ﻿namespace Workflow.Models;
 
 /// <summary>
-/// One of the five stations of the workflow pipeline. The value is the phase's index in
-/// <see cref="PhaseCatalog.All"/>; journals store the name, so renumbering is safe on disk.
+/// One of the stations of a workflow pipeline. The value is the phase's index in
+/// <see cref="PhaseCatalog.All"/>, which is a lookup table, not an order: the order of each
+/// <see cref="ReviewMode"/> comes from <see cref="PhasePipeline"/>. Journals store the name, so
+/// renumbering is safe on disk.
 /// </summary>
 public enum WorkflowPhase
 {
@@ -20,6 +22,21 @@ public enum WorkflowPhase
 
     /// <summary>Station 5 - Implementierung.</summary>
     Implementation = 4,
+
+    /// <summary>Challenge step 1 - Rekonstruktion: builds the test frame from the task, not from the spec.</summary>
+    Reconstruction = 5,
+
+    /// <summary>Challenge step 2 - Angriff: attacks spec and plan (Codex).</summary>
+    Attack = 6,
+
+    /// <summary>Challenge step 3 - Widerlegung: tries to refute the attack findings.</summary>
+    Refutation = 7,
+
+    /// <summary>Challenge step 4 - Resolvement: changes spec and plan for the findings that survived (Codex).</summary>
+    ChallengeResolution = 8,
+
+    /// <summary>Challenge step 5 - Vereinfachen: cuts spec and plan down after the Resolvement.</summary>
+    ChallengeSimplifier = 9,
 }
 
 /// <summary>Visual state of a single phase indicator.</summary>

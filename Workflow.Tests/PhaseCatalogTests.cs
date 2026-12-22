@@ -5,11 +5,16 @@ namespace Workflow.Tests;
 public class PhaseCatalogTests
 {
     [Fact]
-    public void All_HasFivePhasesInPipelineOrder()
+    public void All_HoldsTenDefinitions()
     {
+        // Arrange
         var all = PhaseCatalog.All;
 
-        Assert.Equal(5, all.Count);
+        // Act
+        var count = all.Count;
+
+        // Assert - a lookup table indexed by the enum value; the order lives in PhasePipeline.
+        Assert.Equal(10, count);
         Assert.Equal(WorkflowPhase.Specification, all[0].Phase);
         Assert.Equal(WorkflowPhase.Simplifier, all[1].Phase);
         Assert.Equal(WorkflowPhase.Review, all[2].Phase);
@@ -28,6 +33,20 @@ public class PhaseCatalogTests
 
         // Assert - journals and indicators index the catalogue by the enum value.
         Assert.Empty(misplaced);
+    }
+
+    [Fact]
+    public void For_EveryEnumValue_ReturnsTheDefinitionOfThatPhase()
+    {
+        // Arrange
+        var phases = Enum.GetValues<WorkflowPhase>();
+
+        // Act
+        var mismatched = phases.Where(phase => PhaseCatalog.For(phase).Phase != phase).ToList();
+
+        // Assert
+        Assert.Equal(10, phases.Length);
+        Assert.Empty(mismatched);
     }
 
     [Fact]
@@ -52,8 +71,13 @@ public class PhaseCatalogTests
     [InlineData(WorkflowPhase.Specification, "Spezifikation", "yo", "initial_prompt.md", CompletionRule.FilesExist)]
     [InlineData(WorkflowPhase.Simplifier, "Vereinfachen", "yo", "simplifier_prompt.md", CompletionRule.FilesExist)]
     [InlineData(WorkflowPhase.Review, "Review", @"& ""$env:LOCALAPPDATA\Programs\OpenAI\Codex\bin\codex.exe"" --yolo --no-daemon", "review_prompt.md", CompletionRule.FilesExist)]
-    [InlineData(WorkflowPhase.ResolveReview, "Review umsetzen", "yo", "resolve_review_prompt.md", CompletionRule.AllContentChanged)]
+    [InlineData(WorkflowPhase.ResolveReview, "Review umsetzen", "yo", "resolve_review_prompt.md", CompletionRule.FilesExist)]
     [InlineData(WorkflowPhase.Implementation, "Implementierung", "yo", "implementation_prompt.md", CompletionRule.FilesExist)]
+    [InlineData(WorkflowPhase.Reconstruction, "Rekonstruktion", "yo", "challenge_1_reconstruction.md", CompletionRule.FilesExist)]
+    [InlineData(WorkflowPhase.Attack, "Angriff", @"& ""$env:LOCALAPPDATA\Programs\OpenAI\Codex\bin\codex.exe"" --yolo --no-daemon", "challenge_2_attack.md", CompletionRule.FilesExist)]
+    [InlineData(WorkflowPhase.Refutation, "Widerlegung", "yo", "challenge_3_refutation.md", CompletionRule.FilesExist)]
+    [InlineData(WorkflowPhase.ChallengeResolution, "Resolvement", @"& ""$env:LOCALAPPDATA\Programs\OpenAI\Codex\bin\codex.exe"" --yolo --no-daemon", "challenge_4_resolution.md", CompletionRule.FilesExist)]
+    [InlineData(WorkflowPhase.ChallengeSimplifier, "Vereinfachen", "yo", "challenge_5_simplifier.md", CompletionRule.FilesExist)]
     public void For_ReturnsTheSpecifiedDefinition(
         WorkflowPhase phase, string displayName, string launcher, string promptFile, CompletionRule rule)
     {
@@ -71,6 +95,11 @@ public class PhaseCatalogTests
     [InlineData(WorkflowPhase.Review, PromptSubmissionMode.RetryUntilEvidence)]
     [InlineData(WorkflowPhase.ResolveReview, PromptSubmissionMode.PositiveEvidence)]
     [InlineData(WorkflowPhase.Implementation, PromptSubmissionMode.PositiveEvidence)]
+    [InlineData(WorkflowPhase.Reconstruction, PromptSubmissionMode.PositiveEvidence)]
+    [InlineData(WorkflowPhase.Attack, PromptSubmissionMode.RetryUntilEvidence)]
+    [InlineData(WorkflowPhase.Refutation, PromptSubmissionMode.PositiveEvidence)]
+    [InlineData(WorkflowPhase.ChallengeResolution, PromptSubmissionMode.RetryUntilEvidence)]
+    [InlineData(WorkflowPhase.ChallengeSimplifier, PromptSubmissionMode.PositiveEvidence)]
     public void For_EachPhase_DeclaresHowItsPromptSubmissionIsVerified(
         WorkflowPhase phase, PromptSubmissionMode expected)
     {

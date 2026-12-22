@@ -79,12 +79,12 @@ public sealed class TaskTabViewModelTests : IDisposable
     {
         public Task RunAsync(WorkflowRunRequest request, CancellationToken cancellationToken)
         {
-            foreach (var definition in PhaseCatalog.All)
+            foreach (var phase in PhasePipeline.For(ReviewMode.Review))
             {
                 store.RecordPhase(
                     request.Paths,
-                    definition.Phase,
-                    definition.Phase == WorkflowPhase.Implementation ? implementation : PhaseStatus.Completed);
+                    phase,
+                    phase == WorkflowPhase.Implementation ? implementation : PhaseStatus.Completed);
             }
 
             return Task.CompletedTask;
@@ -640,9 +640,9 @@ public sealed class TaskTabViewModelTests : IDisposable
         var paths = new TaskPaths(_root, "alpha");
         Directory.CreateDirectory(paths.TaskDirectory);
         var state = new TaskState { TaskDescription = "d", UpdatedUtc = DateTimeOffset.UtcNow };
-        foreach (var definition in PhaseCatalog.All)
+        foreach (var phase in PhasePipeline.For(ReviewMode.Review))
         {
-            state.Phases.Add(new TaskPhaseState(definition.Phase, PhaseStatus.Pending, null));
+            state.Phases.Add(new TaskPhaseState(phase, PhaseStatus.Pending, null));
         }
 
         vm.LoadForResume(new RecoverableTask(paths, state, WorkflowPhase.ResolveReview));
@@ -662,9 +662,9 @@ public sealed class TaskTabViewModelTests : IDisposable
         var paths = new TaskPaths(_root, "alpha");
         Directory.CreateDirectory(paths.TaskDirectory);
         var state = new TaskState { UpdatedUtc = DateTimeOffset.UtcNow };
-        foreach (var definition in PhaseCatalog.All)
+        foreach (var phase in PhasePipeline.For(ReviewMode.Review))
         {
-            state.Phases.Add(new TaskPhaseState(definition.Phase, PhaseStatus.Pending, null));
+            state.Phases.Add(new TaskPhaseState(phase, PhaseStatus.Pending, null));
         }
 
         vm.LoadForResume(new RecoverableTask(paths, state, WorkflowPhase.Specification));
@@ -839,9 +839,9 @@ public sealed class TaskTabViewModelTests : IDisposable
         File.WriteAllText(paths.DoneAbsolute, "done");
 
         var state = new TaskState { TaskDescription = "d", UpdatedUtc = DateTimeOffset.UtcNow };
-        foreach (var definition in PhaseCatalog.All)
+        foreach (var phase in PhasePipeline.For(ReviewMode.Review))
         {
-            state.Phases.Add(new TaskPhaseState(definition.Phase, PhaseStatus.Completed, DateTimeOffset.UtcNow));
+            state.Phases.Add(new TaskPhaseState(phase, PhaseStatus.Completed, DateTimeOffset.UtcNow));
         }
 
         store.Seed(paths, state);
@@ -904,9 +904,9 @@ public sealed class TaskTabViewModelTests : IDisposable
         store.Seed(paths, onDisk);
 
         var reconciled = new TaskState { TaskDescription = "d", UpdatedUtc = DateTimeOffset.UtcNow };
-        foreach (var definition in PhaseCatalog.All)
+        foreach (var phase in PhasePipeline.For(ReviewMode.Review))
         {
-            reconciled.Phases.Add(new TaskPhaseState(definition.Phase, PhaseStatus.Pending, null));
+            reconciled.Phases.Add(new TaskPhaseState(phase, PhaseStatus.Pending, null));
         }
 
         vm.LoadForResume(new RecoverableTask(paths, reconciled, WorkflowPhase.Specification));
@@ -996,10 +996,11 @@ public sealed class TaskTabViewModelTests : IDisposable
     {
         var state = new TaskState { TaskDescription = "d", UpdatedUtc = LoadedPhaseDone };
 
-        for (var i = 0; i < PhaseCatalog.All.Count; i++)
+        var pipeline = PhasePipeline.For(ReviewMode.Review);
+        for (var i = 0; i < pipeline.Count; i++)
         {
             state.Phases.Add(new TaskPhaseState(
-                PhaseCatalog.All[i].Phase,
+                pipeline[i],
                 statuses[i],
                 statuses[i] == PhaseStatus.Completed ? LoadedPhaseDone : null));
         }

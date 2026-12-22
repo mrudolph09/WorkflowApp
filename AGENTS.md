@@ -2,6 +2,49 @@
 
 Kiro-style Spec-Driven Development on an agentic SDLC
 
+## Repository Overview
+
+**Workflow** is a Windows desktop app (WPF, .NET 8, C# 12) that drives AI coding agents through a fixed five-phase pipeline per task. Each task gets its own tab with an embedded terminal: a ConPTY session rendered in WebView2. The app launches the agent CLI in that terminal, pastes the phase prompt, and treats the phase as finished when its artifact files appear on disk. The UI is German-only.
+
+### Phase pipeline (`Workflow/Models/PhaseCatalog.cs`)
+
+| Phase          | UI label        | Launcher                   | Prompt                     | Completion rule     |
+|----------------|-----------------|----------------------------|----------------------------|---------------------|
+| Specification  | Spezifikation   | `yo`                       | `initial_prompt.md`        | `FilesExist`        |
+| Simplifier     | Vereinfachen    | `yo`                       | `simplifier_prompt.md`     | `FilesExist`        |
+| Review         | Review          | `codex --yolo --no-daemon` | `review_prompt.md`         | `FilesExist`        |
+| ResolveReview  | Review umsetzen | `yo`                       | `resolve_review_prompt.md` | `AllContentChanged` |
+| Implementation | Implementierung | `yo`                       | `implementation_prompt.md` | `FilesExist`        |
+
+The implementation phase can optionally run in **subtask mode**: the plan is split into ordered subtasks, which are tracked in a ledger in a separate repo and each run in a fresh agent session. The spec for this mode is `.kiro/specs/workflow-extension/`.
+
+### Layout
+
+| Path                      | Contents                                                                                       |
+|---------------------------|------------------------------------------------------------------------------------------------|
+| `Workflow/`               | The app (MVVM with CommunityToolkit.Mvvm, MaterialDesignThemes + MahApps.Metro)                |
+| `Workflow/Services/`      | Orchestrator, artifact watcher, auto-answer, desktop jobs, task state/recovery, Codex updater  |
+| `Workflow/Models/`        | Phase catalog, task/subtask state, ledger, scheduler, paths, open-gate items                   |
+| `Workflow/Terminal/`      | ConPTY session and shell locator (Win32 P/Invoke under `Native/`)                              |
+| `Workflow/Prompt/`        | Phase prompt templates (`*.md`), copied to `bin\` at build                                     |
+| `Workflow/Assets/`        | `autoanswer.rules.json`, terminal web assets, icon                                             |
+| `Workflow/verify.ps1`     | Full automated gate (build + tests + contract checks); a skipped check is NOT a passed check   |
+| `Workflow.Tests/`         | xUnit + Xunit.StaFact tests with hand-written fakes in `Fakes/`                                |
+| `tools/GenerateIcon/`     | One-off generator for `workflow.ico`                                                           |
+| `docs/`, `plans/`         | Superpowers specs/plans/reviews and planning-with-files history                                |
+| `.kiro/specs/`            | Kiro spec `workflow-extension` (requirements, design, tasks)                                   |
+| `deliver.bat`             | Builds Release and robocopies it to `C:\Program Files\Workflow` (elevated)                     |
+
+### Build, test, deploy
+
+- `dotnet build Workflow.sln` / `dotnet test Workflow.Tests`. The `Workflow/.roslyn` file, imported by `Directory.Build.props`, sets `AnalysisMode=All` with **warnings as errors**. Suppressions are listed in `Directory.Build.props` along with their reasons.
+- Every build increments `Workflow/build.number`. The window shows the resulting version `1.0.N`. There is no installer; the app is deployed by copying files with `deliver.bat`.
+- Don't use `ConfigureAwait(false)` (CA2007 is suppressed): WPF continuations must resume on the UI thread.
+
+### Not source: never commit
+
+Top-level folders whose names start with `WF_` or `Workflow_` (any capitalization, for example `WF_QUEUE/` or `workflow_border/`) are per-feature evidence and scratch folders: copied sources, logs, `.trx` files, patches. The same goes for `*.stackdump` crash files. Keep all of these out of commits.
+
 ## Project Memory
 Project memory keeps persistent guidance (steering, specs notes, component docs) so Codex honors your standards each run. Treat it as the long-lived source of truth for patterns, conventions, and decisions.
 

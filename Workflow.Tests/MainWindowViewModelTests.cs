@@ -356,9 +356,9 @@ public sealed class MainWindowViewModelTests : IDisposable
         Directory.CreateDirectory(paths.TaskDirectory);
 
         var state = new TaskState { TaskDescription = $"d-{name}", UpdatedUtc = DateTimeOffset.UtcNow };
-        foreach (var definition in PhaseCatalog.All)
+        foreach (var phase in PhasePipeline.For(ReviewMode.Review))
         {
-            state.Phases.Add(new TaskPhaseState(definition.Phase, PhaseStatus.Pending, null));
+            state.Phases.Add(new TaskPhaseState(phase, PhaseStatus.Pending, null));
         }
 
         return new RecoverableTask(paths, state, WorkflowPhase.Specification);
@@ -976,6 +976,34 @@ public sealed class MainWindowViewModelTests : IDisposable
     }
 
     [StaFact]
+    public void LoadTask_ChosenResolutionReport_IsRefused()
+    {
+        // Arrange - the plan is missing and the user picks the task's own spec for it.
+        var scanner = new StubScanner();
+        var task = MakeLoadable("alpha");
+        scanner.Loadable[task.Paths.TaskDirectory] = task;
+        File.WriteAllText(task.Paths.SpecAbsolute, "die Spezifikation");
+        File.WriteAllText(Path.Combine(task.Paths.TaskDirectory, "notes.md"), "x");
+        var messages = new RecordingMessages(true);
+        var report = Path.Combine(task.Paths.TaskDirectory, "alpha-review-resolution.md");
+        File.WriteAllText(report, "Completed");
+        var files = new ScriptedFilePicker(report);
+        var vm = Create(scanner: scanner, picker: new ScriptedPicker(task.Paths.TaskDirectory), messages: messages, filePicker: files);
+
+        // Act
+        vm.LoadTaskCommand.Execute(null);
+
+        // Assert
+        var error = Assert.Single(messages.Errors);
+        Assert.Equal($"'{report}' ist bereits eine Datei des Tasks und kann nicht umbenannt werden.", error);
+        Assert.True(File.Exists(task.Paths.SpecAbsolute));
+        Assert.False(File.Exists(task.Paths.PlanAbsolute));
+        Assert.Empty(scanner.Loaded);
+
+        vm.ShutdownAll();
+    }
+
+    [StaFact]
     public void LoadTask_ChosenFileIsLocked_ShowsTheErrorAndLoadsNothing()
     {
         // Arrange
@@ -1279,12 +1307,12 @@ public sealed class MainWindowViewModelTests : IDisposable
                 return Task.Delay(Timeout.Infinite, cancellationToken);
             }
 
-            foreach (var phase in PhaseCatalog.All)
+            foreach (var phase in PhasePipeline.For(ReviewMode.Review))
             {
                 store.RecordPhase(
                     request.Paths,
-                    phase.Phase,
-                    phase.Phase == WorkflowPhase.Implementation ? implementation : PhaseStatus.Completed);
+                    phase,
+                    phase == WorkflowPhase.Implementation ? implementation : PhaseStatus.Completed);
             }
 
             return Task.CompletedTask;

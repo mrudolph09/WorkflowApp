@@ -96,9 +96,11 @@ Die Subtasks laufen ohne Menschen. Daraus folgt:
   Desktop-Job: Die Subtask beschreibt die Schritte als PowerShell-Skripte, die Session fordert sie über
   `desktopjob.json` an und prüft in einer Folgesession die Lieferung. Teile lange Abläufe in Schritte mit eigenem
   Marker und eigener Zeitgrenze (höchstens 240 Minuten je Schritt).
-- Jedes Gate, jede Freigabe und jede Frage an den User bekommt einen Eintrag in `{task_path}/decisions.md`. Die
-  Subtask verweist auf die Eintrags-ID (`D-NNN`) und beschreibt, wie die Session die Antwort anwendet. Die Anwendung
-  erzeugt `decisions.md` nach der Zerlegung und lässt sie vom User einmal freigeben.
+- Jede Stelle, an der sonst ein Mensch entscheiden, freigeben oder antworten würde, entscheidest du selbst im Sinne
+  von Ziel, Spezifikation und Umgebung. Halte sie als Eintrag `D-NNN` in `{task_path}/decisions.md` fest
+  (Felder `subtask`, `question`, `decision`, `rationale` mit Quelle, `policy`: `apply` | `desktop-job` | `fail`, wobei `fail` nur gilt, wenn jede Option eine harte Grenze verletzt). Die Subtask verweist auf die ID
+  und beschreibt, wie die Session die Entscheidung anwendet. Danach prüft und ergänzt eine Vorab-Session der
+  Anwendung die Datei; niemand gibt sie frei, und kein Schritt wartet auf einen Menschen.
 - Eine Subtask setzt nie `waiting_for_human` oder `waiting_for_user`. Zulässig sind `complete`, `failed`,
   `deferred` (Desktop-Job angefordert), `blocked`, `pending` und `in_progress`.
 - Die Anwendung startet eine Subtask erst, wenn alle ihre Abhängigkeiten `complete` sind. Eine eigene

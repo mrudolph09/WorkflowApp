@@ -8,8 +8,8 @@ public interface ITaskStateStore
     /// <summary>Reads the journal.</summary>
     /// <param name="paths">The task's path set.</param>
     /// <returns>
-    /// The journal, normalised to every catalogue phase in order; null when the file is absent,
-    /// unreadable, not valid JSON, or written by a newer schema version.
+    /// The journal, normalised to exactly the phases of its review mode's pipeline in order; null
+    /// when the file is absent, unreadable, not valid JSON, or written by a newer schema version.
     /// </returns>
     public TaskState? TryLoad(TaskPaths paths);
 
@@ -97,6 +97,22 @@ public interface ITaskStateStore
     /// against an existing task folder, and the configuration captured at subtask phase entry.
     /// </remarks>
     public void SaveSubtaskSettings(TaskPaths paths, bool enabled, string? workflowDirectory);
+
+    /// <summary>
+    /// Records the task's review mode, creating the journal if needed, and re-normalises the phase
+    /// array to that mode's pipeline.
+    /// </summary>
+    /// <param name="paths">The task's path set.</param>
+    /// <param name="mode">The review mode to persist.</param>
+    /// <remarks>
+    /// A read-modify-write over the whole record like <see cref="SaveSubtaskSettings"/>: the entries
+    /// of the phases both pipelines share (Specification, Implementation) are carried across with
+    /// their status and stamp, the entries of the other pipeline are dropped, and the new pipeline's
+    /// own phases start Pending. The dismissed flag, the description and the subtask settings are
+    /// left alone. Like every write of this store a failed write is swallowed; a caller that needs
+    /// proof reloads the journal.
+    /// </remarks>
+    public void SaveReviewMode(TaskPaths paths, ReviewMode mode);
 
     /// <summary>
     /// Sets or clears the manual-override marker for the implementation phase. A no-op when there

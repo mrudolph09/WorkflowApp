@@ -6,17 +6,22 @@ using Workflow.Models;
 namespace Workflow.Services;
 
 /// <summary>
-/// The tokens a prompt template may use, in three layers: the base set the five phase prompts
-/// share, the decomposition set that extends it with the tracking-repository paths, and the
+/// The tokens a prompt template may use, in four sets: the base set the five Review-mode phase
+/// prompts share; the Challenge set that extends it with the four Challenge report paths; the
+/// decomposition set that extends the base set with the tracking-repository paths; and the
 /// execution set that extends that with the per-subtask title and body.
 /// </summary>
 /// <remarks>
 /// <para>
-/// Each layer is built from the one below it, both for the name sets and for the dictionaries, so
+/// Each set is built from the one it extends, both for the name sets and for the dictionaries, so
 /// a token is constructed in exactly one place and the lower layers can never drift.
 /// </para>
 /// <para>
-/// Requirement 6.6: every path token this type adds is absolute, taken verbatim from
+/// The Challenge report paths are working-directory-relative like the base artefact paths, from
+/// <see cref="TaskPaths"/>.
+/// </para>
+/// <para>
+/// Requirement 6.6: every tracking-repository path token this type adds is absolute, taken verbatim from
 /// <see cref="SubtaskPaths"/>. No prompt composes a root with a relative fragment, and no prompt
 /// re-derives a path the application already supplies. The base tokens keep their existing
 /// working-directory-relative artefact paths unchanged - the existing phase prompts must
@@ -34,6 +39,7 @@ public static class PromptVariables
         "spec_path",
         "plan_path",
         "review_path",
+        "review_resolution_path",
         "simplified_path",
         "done_path",
     };
@@ -49,6 +55,20 @@ public static class PromptVariables
             "tasktitel",
             "task_path",
             "subtask_path",
+        };
+
+    /// <summary>
+    /// Token names the five Challenge prompts may use: <see cref="KnownNames"/> plus the paths of the
+    /// four Challenge reports. Deliberately not part of <see cref="KnownNames"/>, so a Review prompt
+    /// that uses <c>{attack_path}</c> fails validation and rendering.
+    /// </summary>
+    public static IReadOnlyCollection<string> ChallengeNames { get; } =
+        new HashSet<string>(KnownNames, StringComparer.Ordinal)
+        {
+            "reconstruction_path",
+            "attack_path",
+            "refutation_path",
+            "resolution_path",
         };
 
     /// <summary>
@@ -79,9 +99,27 @@ public static class PromptVariables
             ["spec_path"] = paths.SpecRelative,
             ["plan_path"] = paths.PlanRelative,
             ["review_path"] = paths.ReviewRelative,
+            ["review_resolution_path"] = paths.ReviewResolutionRelative,
             ["simplified_path"] = paths.SimplifiedRelative,
             ["done_path"] = paths.DoneRelative,
         };
+    }
+
+    /// <summary>Extends <see cref="For"/> with the four report paths of the Challenge prompts.</summary>
+    /// <param name="paths">The task's path set.</param>
+    /// <param name="taskDescription">The plain-text task description.</param>
+    /// <returns>A dictionary covering every name in <see cref="ChallengeNames"/>.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="paths"/> is null.</exception>
+    public static Dictionary<string, string> ForChallenge(TaskPaths paths, string taskDescription)
+    {
+        var variables = For(paths, taskDescription);
+
+        variables["reconstruction_path"] = paths.ReconstructionRelative;
+        variables["attack_path"] = paths.AttackRelative;
+        variables["refutation_path"] = paths.RefutationRelative;
+        variables["resolution_path"] = paths.ResolutionRelative;
+
+        return variables;
     }
 
     /// <summary>Extends <see cref="For"/> with the tracking-repository tokens of the decomposition prompt.</summary>

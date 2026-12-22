@@ -463,22 +463,130 @@ public sealed class ShippedPromptContractTests
         Assert.Empty(Regex.Matches(rendered, TokenPattern, RegexOptions.CultureInvariant));
     }
 
+    /// <summary>The decisions prompt writes the log and ends the pre-flight session with the done marker.</summary>
     [Fact]
-    public void CreateDecisionsPrompt_LeavesTheApprovalToTheApplication()
+    public void CreateDecisionsPrompt_WritesTheLogAndTheDoneMarkerLast()
     {
-        var text = Read(CreateDecisions);
+        // Arrange
+        const string log = "{task_path}/decisions.md";
+        const string marker = "{task_path}/decisions.done";
 
-        Assert.Contains("{task_path}/decisions.md", text, StringComparison.Ordinal);
-        Assert.Contains("Schreibe keine `decisions.approved.json`", text, StringComparison.Ordinal);
+        // Act
+        var text = Read(CreateDecisions);
+        var flattened = ReadFlattened(CreateDecisions);
+
+        // Assert
+        Assert.Contains(log, text, StringComparison.Ordinal);
+        Assert.Contains(marker, text, StringComparison.Ordinal);
+        Assert.Contains("- decision:", text, StringComparison.Ordinal);
+        Assert.Contains("- rationale:", text, StringComparison.Ordinal);
+        Assert.Contains("A-NNN", text, StringComparison.Ordinal);
+        Assert.Contains("alten Format", flattened, StringComparison.Ordinal);
+        Assert.Contains("Sammeleintrag", flattened, StringComparison.Ordinal);
+        Assert.True(
+            text.IndexOf(marker, StringComparison.Ordinal) > text.LastIndexOf(log, StringComparison.Ordinal),
+            "The done marker must be named after the last mention of the decisions log.");
+        Assert.Contains("behalte seine `A-NNN`-Einträge", flattened, StringComparison.Ordinal);
     }
 
+    /// <summary>The no-human appendix points at the decisions log and states the hard-boundary rule.</summary>
     [Fact]
     public void NoHumanPrompt_IsPlainTextThatPointsAtTheDecisions()
     {
+        // Arrange
+        var flattened = ReadFlattened(NoHuman);
+
+        // Act
+        var tokens = TokensIn(NoHuman);
+
+        // Assert
         // Appended verbatim by the CLI, never rendered: a token would reach the agent unreplaced.
-        Assert.Empty(TokensIn(NoHuman));
-        Assert.Contains("AskUserQuestion", Read(NoHuman), StringComparison.Ordinal);
-        Assert.Contains("decisions.md", Read(NoHuman), StringComparison.Ordinal);
+        Assert.Empty(tokens);
+        Assert.Contains("AskUserQuestion", flattened, StringComparison.Ordinal);
+        Assert.Contains("decisions.md", flattened, StringComparison.Ordinal);
+        Assert.Contains("A-NNN", flattened, StringComparison.Ordinal);
+        Assert.Contains("hard boundary", flattened, StringComparison.Ordinal);
+        Assert.Contains("no reason to fail", flattened, StringComparison.Ordinal);
+        Assert.Contains("still fails after your fix attempts", flattened, StringComparison.Ordinal);
+    }
+
+    /// <summary>The subtask prompt states the decision rule and keeps the gate rules.</summary>
+    [Fact]
+    public void RunSubtaskPrompt_StatesTheDecisionRule()
+    {
+        // Arrange
+        var flattened = ReadFlattened(RunSubtask);
+
+        // Act
+        var contains = new[]
+        {
+            "A-NNN",
+            "{task_path}/decisions.md",
+            "every option would cross a hard boundary",
+            "no failure reason",
+            "still red after",
+            "Without a fix the subtask finishes `failed`.",
+            "`policy: desktop-job` means request the step as a desktop job",
+        };
+
+        // Assert
+        Assert.All(contains, phrase => Assert.Contains(phrase, flattened, StringComparison.Ordinal));
+    }
+
+    /// <summary>No shipped prompt plans or waits for a human gate.</summary>
+    [Fact]
+    public void ShippedPrompts_ContainNoHumanGateWording()
+    {
+        // Arrange
+        string[] forbidden =
+        [
+            "you cannot do UI tests",
+            "unresolved human decisions",
+            "Der User prüft",
+            "vom User einmal freigeben",
+            "Do not guess",
+            "- answer:",
+            "freigeben mit Play",
+            "decisions.approved.json",
+        ];
+
+        // Act
+        var offences = Directory
+            .EnumerateFiles(ShippedPromptDirectory, "*.md")
+            .SelectMany(file => forbidden
+                .Where(phrase => File.ReadAllText(file).Contains(phrase, StringComparison.Ordinal))
+                .Select(phrase => $"{Path.GetFileName(file)}: {phrase}"))
+            .ToList();
+
+        // Assert
+        Assert.Empty(offences);
+    }
+
+    /// <summary>The four phase prompts carry the identical autonomy paragraph.</summary>
+    [Fact]
+    public void PhasePrompts_ShareTheIdenticalAutonomyBlock()
+    {
+        // Arrange
+        string[] phasePrompts = ["initial_prompt.md", "simplifier_prompt.md", "review_prompt.md", "resolve_review_prompt.md"];
+
+        // Act
+        var blocks = phasePrompts.Select(name => AutonomyBlock(Read(name))).ToList();
+
+        // Assert
+        Assert.All(blocks, block => Assert.StartsWith("Autonomous run:", block, StringComparison.Ordinal));
+        Assert.All(blocks, block => Assert.Equal(blocks[0], block));
+        Assert.Contains("Commits: only as far as the task description permits.", blocks[0], StringComparison.Ordinal);
+    }
+
+    /// <summary>The paragraph that starts with "Autonomous run:", up to the next blank line, newlines normalised.</summary>
+    private static string AutonomyBlock(string text)
+    {
+        var normalised = text.Replace("\r\n", "\n", StringComparison.Ordinal);
+        var start = normalised.IndexOf("Autonomous run:", StringComparison.Ordinal);
+        Assert.InRange(start, 0, int.MaxValue);
+        var end = normalised.IndexOf("\n\n", start, StringComparison.Ordinal);
+
+        return end < 0 ? normalised[start..] : normalised[start..end];
     }
 
     [Fact]

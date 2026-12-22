@@ -26,6 +26,16 @@ public sealed class FakeTaskStateStore : ITaskStateStore
 
     public Collection<(string Directory, WorkflowPhase[] Phases)> SkipRequests { get; } = [];
 
+    /// <summary>Every <see cref="SaveReviewMode"/> call, in order, whether or not it was dropped.</summary>
+    public Collection<(string Directory, ReviewMode Mode)> ReviewModes { get; } = [];
+
+    /// <summary>
+    /// While set, <see cref="SaveReviewMode"/> records the call in <see cref="ReviewModes"/> and changes
+    /// nothing - a toggle write the real store swallowed, so a reload still shows the old journal
+    /// (WF_CHALLENGE D12).
+    /// </summary>
+    public bool DropReviewModeWrites { get; set; }
+
     /// <summary>While set, <see cref="TrySkipPhases"/> changes nothing and returns null - a write that did not land.</summary>
     public bool FailSkipWrites { get; set; }
 
@@ -81,11 +91,17 @@ public sealed class FakeTaskStateStore : ITaskStateStore
 
         Recorded.Add((phase, status));
         var state = TryLoad(paths) ?? NewState();
-        state.Phases[(int)phase] = new TaskPhaseState(
-            phase,
-            status,
-            status is PhaseStatus.Completed or PhaseStatus.Skipped ? DateTimeOffset.UtcNow : null);
         _states[paths.TaskDirectory] = state;
+
+        // Mirrors the real store: a phase outside the journal's pipeline is not recorded.
+        var index = IndexOf(state, phase);
+        if (index >= 0)
+        {
+            state.Phases[index] = new TaskPhaseState(
+                phase,
+                status,
+                status is PhaseStatus.Completed or PhaseStatus.Skipped ? DateTimeOffset.UtcNow : null);
+        }
     }
 
     public TaskState? TrySkipPhases(TaskPaths paths, IReadOnlyCollection<WorkflowPhase> phases)
@@ -106,16 +122,15 @@ public sealed class FakeTaskStateStore : ITaskStateStore
         var now = DateTimeOffset.UtcNow;
         foreach (var phase in phases)
         {
-            if (!PhaseReconciliation.IsDone(state.Phases[(int)phase].Status))
+            var index = IndexOf(state, phase);
+            if (index >= 0 && !PhaseReconciliation.IsDone(state.Phases[index].Status))
             {
-                state.Phases[(int)phase] = new TaskPhaseState(phase, PhaseStatus.Skipped, now);
+                state.Phases[index] = new TaskPhaseState(phase, PhaseStatus.Skipped, now);
             }
         }
 
         var readBack = TryLoad(paths);
-        return readBack is not null && phases.All(p => PhaseReconciliation.IsDone(readBack.Phases[(int)p].Status))
-            ? readBack
-            : null;
+        return readBack is not null && phases.All(p => IsDone(readBack, p)) ? readBack : null;
     }
 
     public void ReplacePhases(TaskPaths paths, IReadOnlyList<TaskPhaseState> phases)
@@ -132,11 +147,8 @@ public sealed class FakeTaskStateStore : ITaskStateStore
             return;
         }
 
-        state.Phases.Clear();
-        foreach (var entry in phases)
-        {
-            state.Phases.Add(entry);
-        }
+        // Mirrors the real store: normalised to the pipeline of the stored mode.
+        state.Phases = Normalise(phases, state.ReviewMode);
     }
 
     public void SetDismissed(TaskPaths paths, bool dismissed)
@@ -159,6 +171,23 @@ public sealed class FakeTaskStateStore : ITaskStateStore
         var state = TryLoad(paths) ?? NewState();
         state.SubtasksEnabled = enabled;
         state.WorkflowDirectory = workflowDirectory;
+        _states[paths.TaskDirectory] = state;
+    }
+
+    public void SaveReviewMode(TaskPaths paths, ReviewMode mode)
+    {
+        ArgumentNullException.ThrowIfNull(paths);
+
+        ReviewModes.Add((paths.TaskDirectory, mode));
+        if (DropReviewModeWrites)
+        {
+            return;
+        }
+
+        // Mirrors the real store: created if missing, shared phases carried, the rest re-normalised.
+        var state = TryLoad(paths) ?? NewState();
+        state.ReviewMode = mode;
+        state.Phases = Normalise(state.Phases, mode);
         _states[paths.TaskDirectory] = state;
     }
 
@@ -187,11 +216,52 @@ public sealed class FakeTaskStateStore : ITaskStateStore
     {
         var state = new TaskState { CreatedUtc = DateTimeOffset.UtcNow, UpdatedUtc = DateTimeOffset.UtcNow };
 
-        foreach (var definition in PhaseCatalog.All)
+        foreach (var phase in PhasePipeline.For(ReviewMode.Review))
         {
-            state.Phases.Add(new TaskPhaseState(definition.Phase, PhaseStatus.Pending, null));
+            state.Phases.Add(new TaskPhaseState(phase, PhaseStatus.Pending, null));
         }
 
         return state;
+    }
+
+    // Mirrors TaskStateStore: entries are found by phase, never by (int) value.
+    private static int IndexOf(TaskState state, WorkflowPhase phase)
+    {
+        for (var i = 0; i < state.Phases.Count; i++)
+        {
+            if (state.Phases[i].Phase == phase)
+            {
+                return i;
+            }
+        }
+
+        return -1;
+    }
+
+    private static bool IsDone(TaskState state, WorkflowPhase phase)
+    {
+        var index = IndexOf(state, phase);
+        return index >= 0 && PhaseReconciliation.IsDone(state.Phases[index].Status);
+    }
+
+    // Mirrors TaskStateStore.Normalise: exactly the mode's pipeline, existing entries kept, the rest
+    // Pending, entries of other phases dropped.
+    private static Collection<TaskPhaseState> Normalise(IEnumerable<TaskPhaseState> existing, ReviewMode mode)
+    {
+        var byPhase = new Dictionary<WorkflowPhase, TaskPhaseState>();
+        foreach (var entry in existing)
+        {
+            byPhase[entry.Phase] = entry;
+        }
+
+        var result = new Collection<TaskPhaseState>();
+        foreach (var phase in PhasePipeline.For(mode))
+        {
+            result.Add(byPhase.TryGetValue(phase, out var found)
+                ? found
+                : new TaskPhaseState(phase, PhaseStatus.Pending, null));
+        }
+
+        return result;
     }
 }

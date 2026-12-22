@@ -82,7 +82,7 @@ If implementation reveals that the approved plan cannot be followed:
 
 Implementation-detail deviations may proceed if they preserve the specification and architecture.
 
-Architectural or specification deviations must be explicitly surfaced before changing the canonical plan.
+Architectural or specification deviations are decided by the decision rule in 'Unattended run', recorded as an `A-NNN` entry in `{task_path}/decisions.md` and in `findings.md`, before changing the canonical plan.
 
 ## Execution
 
@@ -151,11 +151,27 @@ step, and if it fails it is `failed`.
 There is no human in the loop. The application runs every subtask unattended, possibly overnight.
 
 * Never ask. `AskUserQuestion` is disabled; text questions in the terminal are never answered.
-* Gate decisions, approvals and every other question meant for a human are answered in advance in
-  `{task_path}/decisions.md`. For these questions that file outranks the specification, the plan and
-  `subtask.md`. Cite the entry ID (`D-NNN`) wherever you apply a decision.
-* No matching entry: finish with `status = "failed"` and
-  `failreason = "Entscheidung fehlt in decisions.md: <question>"`. Do not guess.
+* Decisions: an entry in `{task_path}/decisions.md` (`D-NNN` or `A-NNN`) that answers your question outranks the
+  specification, the plan and `subtask.md` for that question. Apply `decision` and cite the ID. Legacy entries:
+  a filled `answer` wins over `default`; `use-default` means `apply`. A legacy `policy: fail` entry, including
+  the old catch-all for unlisted questions, only records that no human answer existed in advance; it is no
+  failure reason: treat its question as having no matching entry.
+* Policy of a new-format entry (it has a `decision` field; `fail` is written there only for a hard boundary):
+  `policy: apply` means apply `decision`; `policy: desktop-job` means request the step as a desktop job (see
+  "Desktop jobs") instead of doing it yourself; `policy: fail` means finish `failed` citing the ID, and
+  `rationale` names the hard boundary. This is not the legacy `fail` described above.
+* No matching entry: decide yourself in the interest of the task goal, the specification and the environment,
+  preferring the reversible, local option with the smallest scope. Before acting on it, append it to
+  `{task_path}/decisions.md` (atomically: `decisions.md.tmp`, then rename) as `## A-NNN` under
+  `## Autonome Entscheidungen`, with `by`, `question`, `decision`, `rationale` and `policy: apply`.
+* For a missing decision, finish with `status = "failed"` only when every option would cross a hard boundary
+  (production deployment the task does not ask for, the rules of the user's global CLAUDE.md, secrets in files
+  or output, destructive action outside the task's scope); `failreason` names the boundary.
+* This rule covers decisions only. The gate rules above stay in force: a required gate or acceptance step that
+  is still `failed` after your fix attempts, failing tests at completion, or an implementation error you cannot
+  resolve still end the subtask `failed` with the reason. Example: a required unit test still red after
+  remediation ends `failed`; an unlisted harmless local implementation choice is decided, recorded as `A-NNN`
+  and applied.
 * Do not check predecessor subtasks yourself beyond what `subtask.md` prescribes: the application starts this
   session only after every dependency of this subtask is `complete`.
 

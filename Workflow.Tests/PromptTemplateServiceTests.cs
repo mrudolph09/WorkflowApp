@@ -170,15 +170,46 @@ public sealed class PromptTemplateServiceTests : IDisposable
         Assert.Contains("verify.ps1", Shipped("implementation_prompt.md"), StringComparison.Ordinal);
     }
 
-    [Fact]
-    public void ShippedResolveReviewPrompt_GuaranteesADetectableWrite()
+    [Theory]
+    [InlineData("review_prompt.md")]
+    [InlineData("resolve_review_prompt.md")]
+    public void ReviewPrompts_RenderOriginalTaskVerbatim(string template)
     {
-        // Phase 3 completes on a content change; a resolver that rejects every finding must
-        // still write something or the phase never advances.
+        const string description = "First line\nGrüße 世界 {braces} {spec_path} {review_resolution_path}";
+        var service = new PromptTemplateService(Path.Combine(AppContext.BaseDirectory, "Prompt"));
+        var rendered = service.Render(template, PromptVariables.For(new TaskPaths(@"C:\work", "demo"), description));
+        Assert.Contains("Original task:\n" + description, rendered.Replace("\r\n", "\n", StringComparison.Ordinal), StringComparison.Ordinal);
+        Assert.False(rendered.StartsWith("/review", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void ShippedResolveReviewPrompt_RequiresPersistentResolutionAndFinalPublication()
+    {
+        // Completion must also work for zero findings and rejected findings.
         var text = Shipped("resolve_review_prompt.md");
 
         Assert.NotEmpty(text.Trim());
         Assert.Contains("## Review resolution", text, StringComparison.Ordinal);
+        Assert.Contains("{review_resolution_path}.tmp", text, StringComparison.Ordinal);
+        Assert.Contains("last action", text, StringComparison.Ordinal);
+        Assert.Contains("exactly once", text, StringComparison.Ordinal);
+        Assert.Contains("Zero findings", text, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ShippedReviewPrompt_RequiresEvidenceRefutationAndFinalPublication()
+    {
+        var text = Shipped("review_prompt.md");
+        foreach (var requirement in new[]
+        {
+            "R-01", "blocker / major / minor", "source evidence", "attempted refutation",
+            "Zero findings", "current behavior, intended behavior", "unrelated working-tree changes",
+            "read-only", "Do not run builds, tests", "{review_path}.tmp", "last file action",
+            "approve, request changes, or block",
+        })
+        {
+            Assert.Contains(requirement, text, StringComparison.Ordinal);
+        }
     }
 
     [Fact]

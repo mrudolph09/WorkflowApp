@@ -39,16 +39,19 @@ public sealed partial class TaskTabViewModel : ObservableObject, ISubtaskConfigu
         "Task komplett von vorn beginnen? Spezifikation und alle Phasen werden neu ausgeführt.";
 
     /// <summary>
+    /// The info line after a toggle of the review-mode switch whose journal write did not land
+    /// (WF_CHALLENGE spec 7.3, D12): the switch has been set back to the journal's mode.
+    /// </summary>
+    private const string ReviewModeNotSavedMessage =
+        "Der Prüfmodus konnte nicht gespeichert werden; der Task bleibt im bisherigen Modus.";
+
+    /// <summary>
     /// The info line when <c>Implementierung beginnen</c> could not record its skips (Workflow_LoadFix
     /// spec 8.3, D19): nothing was started, because Implementation must never run on a journal that
     /// does not say the phases before it were skipped.
     /// </summary>
     private const string SkipNotRecordedMessage =
         "Implementierung nicht gestartet: Das Überspringen der Review konnte nicht in .workflow-state.json gespeichert werden.";
-
-    /// <summary>The phases <c>Implementierung beginnen</c> skips (Workflow_LoadFix spec 8.3).</summary>
-    private static readonly WorkflowPhase[] SkippablePhases =
-        [WorkflowPhase.Simplifier, WorkflowPhase.Review, WorkflowPhase.ResolveReview];
 
     private readonly ITaskFolderService _folders;
     private readonly IWorkflowOrchestrator _orchestrator;
@@ -185,6 +188,13 @@ public sealed partial class TaskTabViewModel : ObservableObject, ISubtaskConfigu
     private bool _subtasksEnabled;
 
     /// <summary>
+    /// True when this task runs in Challenge mode, false for Review mode (WF_CHALLENGE spec 7.3). The
+    /// phase indicators show only the pipeline of the selected mode and are rebuilt when it changes.
+    /// </summary>
+    [ObservableProperty]
+    private bool _isChallengeMode;
+
+    /// <summary>
     /// The tracking repository selected for subtask mode, or null while none is chosen
     /// (requirement 1.2). Distinct from <see cref="WorkingDirectory"/>, which is the product
     /// working directory the sessions run in.
@@ -288,17 +298,8 @@ public sealed partial class TaskTabViewModel : ObservableObject, ISubtaskConfigu
         }
 
         Terminal = terminal;
-        Phases = new ObservableCollection<PhaseIndicatorViewModel>(
-            PhaseCatalog.All.Select(d => new PhaseIndicatorViewModel(d)));
-
-        // 'Implementierung beginnen' depends on the Spezifikation and Implementierung indicators,
-        // which ApplyJournal, ApplyProgress, ResetPhaseIndicators and the skip all write. Listening
-        // here covers every writer at once; the tab owns the indicators for its whole lifetime, so
-        // the handlers never outlive them (Workflow_LoadFix spec 8.2).
-        foreach (var indicator in Phases)
-        {
-            indicator.PropertyChanged += (_, _) => StartImplementationCommand.NotifyCanExecuteChanged();
-        }
+        Phases = [];
+        RebuildPhaseIndicators();
 
         RecentDirectories = new ObservableCollection<string>(settings.Settings.RecentDirectories);
 
@@ -326,7 +327,7 @@ public sealed partial class TaskTabViewModel : ObservableObject, ISubtaskConfigu
             WorkflowDirectory = settings.Settings.LastWorkflowDirectory;
         }
 
-        // A run pauses the gate itself while it holds for the approval of its decisions (B7); the
+        // A run can pause the gate itself (the user's pause or code); the
         // property follows, so Play appears. Posted when raised off the creating thread, because the
         // property drives command state. The gate lives exactly as long as this tab, so the handler
         // never outlives it.
@@ -489,6 +490,21 @@ public sealed partial class TaskTabViewModel : ObservableObject, ISubtaskConfigu
     /// </remarks>
     public bool IsSubtaskConfigurationEditable => _activePhase != WorkflowPhase.Implementation;
 
+    /// <summary>
+    /// True while the review-mode switch may be changed: every indicator other than Spezifikation is
+    /// Pending (WF_CHALLENGE spec 7.3). A running or finished (Completed, Skipped) later phase locks it;
+    /// restarting the task resets the indicators and unlocks it during Spezifikation.
+    /// </summary>
+    /// <remarks>
+    /// A phase the journal holds as Active after a crash is shown Pending by <see cref="ApplyJournal"/>
+    /// and does not lock: that phase is re-run anyway (decision D5). Announced by the indicators' change
+    /// handler, which covers every writer of an indicator.
+    /// </remarks>
+    public bool IsReviewModeEditable =>
+        Phases.All(p => p.Phase == WorkflowPhase.Specification || p.Status == PhaseStatus.Pending);
+
+    private ReviewMode CurrentReviewMode => IsChallengeMode ? ReviewMode.Challenge : ReviewMode.Review;
+
     /// <summary>This tab's terminal.</summary>
     public TerminalViewModel Terminal { get; }
 
@@ -582,6 +598,11 @@ public sealed partial class TaskTabViewModel : ObservableObject, ISubtaskConfigu
             // directory through the MRU as though the user had just picked it.
             SubtasksEnabled = task.State.SubtasksEnabled;
             WorkflowDirectory = task.State.WorkflowDirectory;
+
+            // WF_CHALLENGE spec 7.3: the journal's mode wins. Set before ApplyJournal, so the
+            // indicators it paints are those of the journal's pipeline; the suppression keeps the
+            // toggle handler from writing it back.
+            IsChallengeMode = task.State.ReviewMode == ReviewMode.Challenge;
 
             ApplyJournal(task.State);
             SeedSubtaskIndicatorFromLedger(task.Paths.TaskName);
@@ -794,6 +815,13 @@ public sealed partial class TaskTabViewModel : ObservableObject, ISubtaskConfigu
 
         var state = _stateStore.TryLoad(paths);
 
+        // WF_CHALLENGE spec 7.3: the journal's mode wins, also for a finished task, so this comes before
+        // every return below. The toggle handler finds the journal already in that mode and writes nothing.
+        if (state is not null)
+        {
+            IsChallengeMode = state.ReviewMode == ReviewMode.Challenge;
+        }
+
         // The same reconciliation the startup scan applies, from the same helper: an unreconciled
         // re-arm would resume into a phase whose inputs have been deleted, or re-run one whose
         // outputs already exist (SPEC section 6.3.2). Without a journal there is nothing to
@@ -821,14 +849,102 @@ public sealed partial class TaskTabViewModel : ObservableObject, ISubtaskConfigu
 
     // From the given phase on, never before it: the phases before a resumed run's start phase are
     // the only record that they happened - the same split ClearPhasesFrom makes in the journal.
+    // By position in the shown pipeline, not by enum value: the Challenge phases are numbered after
+    // Implementation (WF_CHALLENGE spec 7.3).
     private void ResetPhaseIndicators(WorkflowPhase from = WorkflowPhase.Specification)
     {
+        var reached = false;
         foreach (var indicator in Phases)
         {
-            if (indicator.Phase >= from)
+            reached |= indicator.Phase == from;
+            if (reached)
             {
                 indicator.Status = PhaseStatus.Pending;
             }
+        }
+    }
+
+    // WF_CHALLENGE spec 7.3: the indicators show only the pipeline of the tab's mode. A phase both
+    // pipelines share (Spezifikation, Implementierung) keeps its status across the rebuild, so a toggle
+    // while Spezifikation runs leaves it yellow.
+    private void RebuildPhaseIndicators()
+    {
+        var carried = new Dictionary<WorkflowPhase, PhaseStatus>();
+        foreach (var old in Phases)
+        {
+            carried[old.Phase] = old.Status;
+            old.PropertyChanged -= OnPhaseIndicatorChanged;
+        }
+
+        Phases.Clear();
+
+        foreach (var phase in PhasePipeline.For(CurrentReviewMode))
+        {
+            var indicator = new PhaseIndicatorViewModel(PhaseCatalog.For(phase))
+            {
+                Status = carried.TryGetValue(phase, out var status) ? status : PhaseStatus.Pending,
+            };
+            indicator.PropertyChanged += OnPhaseIndicatorChanged;
+            Phases.Add(indicator);
+        }
+
+        OnPropertyChanged(nameof(IsReviewModeEditable));
+        StartImplementationCommand.NotifyCanExecuteChanged();
+    }
+
+    // 'Implementierung beginnen' depends on the Spezifikation and Implementierung indicators, and the
+    // switch lock on all of them; ApplyJournal, ApplyProgress, ResetPhaseIndicators and the skip all
+    // write them. Listening here covers every writer at once (Workflow_LoadFix spec 8.2). Named, so
+    // RebuildPhaseIndicators can detach it from the indicators it drops.
+    private void OnPhaseIndicatorChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        StartImplementationCommand.NotifyCanExecuteChanged();
+        OnPropertyChanged(nameof(IsReviewModeEditable));
+    }
+
+    // WF_CHALLENGE spec 7.3 and D12. A toggle is written to the journal at once and verified by reload:
+    // TaskStateStore.Save swallows IO errors, so only the reload says whether the write landed. On a
+    // mismatch the switch goes back to the journal's mode - this handler then finds journal and switch
+    // equal and writes nothing - so tab and journal never disagree while a journal exists. Adoption
+    // from the journal (LoadForResume, RefreshResumeStateFromJournal) ends at the equality check too.
+    partial void OnIsChallengeModeChanged(bool value)
+    {
+        RebuildPhaseIndicators();
+
+        if (_suppressFolderSync
+            || string.IsNullOrWhiteSpace(WorkingDirectory)
+            || string.IsNullOrWhiteSpace(TaskName)
+            || !_folders.Validate(TaskName, WorkingDirectory).IsValid)
+        {
+            return;
+        }
+
+        var paths = new TaskPaths(WorkingDirectory, TaskName);
+        var state = _stateStore.TryLoad(paths);
+
+        // No journal yet: StartWorkflow saves the mode right after the description.
+        if (state is null || state.ReviewMode == CurrentReviewMode)
+        {
+            return;
+        }
+
+        var previous = state.ReviewMode;
+        _stateStore.SaveReviewMode(paths, CurrentReviewMode);
+
+        var reloaded = _stateStore.TryLoad(paths);
+        if (reloaded is null || reloaded.ReviewMode != CurrentReviewMode)
+        {
+            // ResumePhase is left alone: it still belongs to the journal's pipeline.
+            IsChallengeMode = (reloaded?.ReviewMode ?? previous) == ReviewMode.Challenge;
+            InfoMessage = ReviewModeNotSavedMessage;
+            return;
+        }
+
+        // No reconcile: the lock keeps every phase after Spezifikation Pending, and the next folder
+        // sync or startup scan reconciles as before.
+        if (!IsRunning && ResumePhase is not null)
+        {
+            ResumePhase = PhaseReconciliation.FirstIncomplete(reloaded) ?? ResumePhase;
         }
     }
 
@@ -1198,13 +1314,18 @@ public sealed partial class TaskTabViewModel : ObservableObject, ISubtaskConfigu
             return;
         }
 
+        // WF_CHALLENGE spec 7.3: the journal the description just created or updated carries the tab's
+        // mode. A write the store swallows leaves the run in the tab's mode (spec 8).
+        _stateStore.SaveReviewMode(paths, CurrentReviewMode);
+
         // Any start uses up the tab's own queue (WF_QUEUE spec Q6); a refused start returned above and keeps it.
         QueuedAfter = null;
 
+        // Start guard (D12), before IsRunning and the indicator reset.
+        var startPhase = StartPhaseInPipeline(ResumePhase ?? WorkflowPhase.Specification);
+
         IsNameLocked = true;
         IsRunning = true;
-
-        var startPhase = ResumePhase ?? WorkflowPhase.Specification;
 
         // The orchestrator's first act is to clear the journal from the start phase on
         // (ClearPhasesFrom); the indicators follow suit here, after the start gate, so a refused
@@ -1277,13 +1398,33 @@ public sealed partial class TaskTabViewModel : ObservableObject, ISubtaskConfigu
             // gate rather than a fresh one, so a pause armed before Start still counts.
             _pauseGate,
             // WF_DESKTOPJOBBUTTON spec 4.6: the tab's own signal, so the button reaches this run's wait.
-            _desktopJobStart);
+            _desktopJobStart,
+            // WF_CHALLENGE spec 7.1: a delegate, not a value - the run re-reads the switch after each
+            // pause hold, so a toggle during Spezifikation still decides the next phase.
+            () => CurrentReviewMode);
 
         // Kept, not discarded: CompleteTaskAsync awaits this handle so the tab closes only after the
         // run has ended (requirement 5.3). Still not awaited HERE - StartWorkflow must return to the
         // dispatcher at once - so on every path except that await, RunAsync's own catch list is the
         // only error surface. On that one path it is not: see CompleteTaskAsync's remarks.
         _runTask = RunAsync(request, _run.Token);
+    }
+
+    // Start guard (WF_CHALLENGE spec 7.3, D12): a start phase outside the pipeline of the tab's mode becomes
+    // the pipeline's second phase when Spezifikation is done, else Specification - under the switch lock no
+    // later phase can be done. Keeps the orchestrator's ArgumentOutOfRangeException unreachable from here.
+    private WorkflowPhase StartPhaseInPipeline(WorkflowPhase startPhase)
+    {
+        var pipeline = PhasePipeline.For(CurrentReviewMode);
+        if (pipeline.Contains(startPhase))
+        {
+            return startPhase;
+        }
+
+        var specification = Phases.First(p => p.Phase == WorkflowPhase.Specification).Status;
+        return specification is PhaseStatus.Completed or PhaseStatus.Skipped
+            ? pipeline[1]
+            : WorkflowPhase.Specification;
     }
 
     // StartWorkflow deliberately does not await this task, so every failure it can produce has to
@@ -1623,8 +1764,9 @@ public sealed partial class TaskTabViewModel : ObservableObject, ISubtaskConfigu
 
     /// <summary>
     /// <c>Implementierung beginnen</c> (Workflow_LoadFix spec section 8): ends a running run by
-    /// cancelling it, re-reconciles the journal with the disk, records Vereinfachen, Review and
-    /// Review umsetzen as skipped where they are not completed in one verified write, and starts a run
+    /// cancelling it, re-reconciles the journal with the disk, records the phases between Spezifikation
+    /// and Implementierung of the tab's mode (<see cref="PhasePipeline.Skippable"/>) as skipped where
+    /// they are not completed in one verified write, and starts a run
     /// at Implementation - in subtask mode when the checkbox says so.
     /// </summary>
     /// <remarks>
@@ -1742,7 +1884,7 @@ public sealed partial class TaskTabViewModel : ObservableObject, ISubtaskConfigu
 
         // Step 5 (D19): one write, verified by reading it back. A review that did complete keeps its
         // green - it happened - and the indicators show what the journal holds after the write.
-        var skipped = _stateStore.TrySkipPhases(paths, SkippablePhases);
+        var skipped = _stateStore.TrySkipPhases(paths, PhasePipeline.Skippable(CurrentReviewMode));
         if (skipped is null)
         {
             InfoMessage = SkipNotRecordedMessage;

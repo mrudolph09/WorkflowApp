@@ -56,6 +56,12 @@ namespace Workflow.Services;
 /// the lock and screen-saver checks, the CPU check and the input watch still apply. Null - the
 /// default - never skips an idle wait, so existing construction sites are unaffected.
 /// </param>
+/// <param name="Mode">
+/// Reads the tab's review mode (WF_CHALLENGE spec 7.1). The run resolves its pipeline from it once at the
+/// start and reads it again after every pause hold, so a switch toggled while Spezifikation runs or while
+/// the run is paused behind it takes effect at the next phase. Null - the default - means
+/// <see cref="ReviewMode.Review"/>, so existing construction sites are unaffected.
+/// </param>
 public sealed record WorkflowRunRequest(
     TaskPaths Paths,
     string TaskDescription,
@@ -67,12 +73,13 @@ public sealed record WorkflowRunRequest(
     IProgress<SubtaskProgress>? SubtaskProgress = null,
     IProgress<string?>? LauncherStatus = null,
     PhasePauseGate? Pause = null,
-    DesktopJobStartSignal? DesktopJobStart = null);
+    DesktopJobStartSignal? DesktopJobStart = null,
+    Func<ReviewMode>? Mode = null);
 
-/// <summary>Drives a task through the phases of the catalogue.</summary>
+/// <summary>Drives a task through the phases of the pipeline of its review mode.</summary>
 public interface IWorkflowOrchestrator
 {
-    /// <summary>Runs the phases in catalogue order.</summary>
+    /// <summary>Runs the phases of the review mode's pipeline in pipeline order, from the start phase on.</summary>
     /// <param name="request">Run parameters.</param>
     /// <param name="cancellationToken">Cancels the run and disposes the session.</param>
     /// <returns>A task that completes after the implementation phase is signalled.</returns>

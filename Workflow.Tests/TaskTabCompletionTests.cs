@@ -141,6 +141,8 @@ public sealed class TaskTabCompletionTests : IDisposable
         public void SaveSubtaskSettings(TaskPaths paths, bool enabled, string? workflowDirectory) =>
             _inner.SaveSubtaskSettings(paths, enabled, workflowDirectory);
 
+        public void SaveReviewMode(TaskPaths paths, ReviewMode mode) => _inner.SaveReviewMode(paths, mode);
+
         public void SetImplementationCompletedManually(TaskPaths paths, bool completedManually)
         {
             _inner.SetImplementationCompletedManually(paths, completedManually);

@@ -21,6 +21,7 @@ public sealed class PromptTemplateCatalogTests : IDisposable
     private const string BaseToken = "done_path";
     private const string CreationToken = "tasktitel";
     private const string RunToken = "subtask_title";
+    private const string ChallengeToken = "reconstruction_path";
 
     private readonly string _dir;
 
@@ -52,10 +53,16 @@ public sealed class PromptTemplateCatalogTests : IDisposable
         ["counter_prompt.md"] = "Zaehler {" + CreationToken + "}",
         ["evidence_gate.md"] = "Nachweis {" + CreationToken + "}",
         ["run_subtask.md"] = "Ausfuehrung {" + RunToken + "} {subtask}",
-        // B7 and B6: the decision pre-flight shares the decomposition layer; the appended system
+        // The decision pre-flight shares the decomposition layer; the appended system
         // prompt is never rendered, so it admits no token at all.
         ["create_decisions.md"] = "Entscheidungen {" + CreationToken + "} {task_path} {subtask_path}",
         ["no_human.md"] = "Niemand an der Tastatur.",
+        // The five challenge prompts use the base set plus the four challenge report tokens.
+        ["challenge_1_reconstruction.md"] = "Rekonstruktion {" + BaseToken + "} {" + ChallengeToken + "}",
+        ["challenge_2_attack.md"] = "Angriff {" + BaseToken + "} {attack_path}",
+        ["challenge_3_refutation.md"] = "Widerlegung {" + BaseToken + "} {refutation_path}",
+        ["challenge_4_resolution.md"] = "Resolvement {" + BaseToken + "} {resolution_path}",
+        ["challenge_5_simplifier.md"] = "Vereinfachen {" + BaseToken + "} {simplified_path} {resolution_path}",
     };
 
     private void Write(string name, string content) =>
@@ -117,6 +124,13 @@ public sealed class PromptTemplateCatalogTests : IDisposable
     // The pre-flight prompt is decomposition-layer; the appended system prompt admits nothing.
     [InlineData("create_decisions.md", RunToken)]
     [InlineData("no_human.md", BaseToken)]
+    // Execution-set tokens in the five challenge prompts, and a challenge token in a Review prompt.
+    [InlineData("challenge_1_reconstruction.md", "subtask")]
+    [InlineData("challenge_2_attack.md", "subtask")]
+    [InlineData("challenge_3_refutation.md", "subtask")]
+    [InlineData("challenge_4_resolution.md", "subtask")]
+    [InlineData("challenge_5_simplifier.md", "subtask")]
+    [InlineData("review_prompt.md", "attack_path")]
     public void ValidateAll_ReportsATokenThatIsNotInThatFilesOwnSet(string fileName, string illegalToken)
     {
         WriteAllEight();
@@ -189,7 +203,10 @@ public sealed class PromptTemplateCatalogTests : IDisposable
         Assert.Contains(fileName, error, StringComparison.Ordinal);
     }
 
-    /// <summary>Requirement 6.3 counts the shipped set; a ninth file must reach the catalog too.</summary>
+    /// <summary>
+    /// Requirement 6.3 counts the shipped set (now sixteen files with the five challenge prompts); a
+    /// further file must reach the catalog too.
+    /// </summary>
     [Fact]
     public void ShippedPromptDirectory_ShipsExactlyTheEightFilesRequirement63Enumerates()
     {
@@ -243,6 +260,11 @@ public sealed class PromptTemplateCatalogTests : IDisposable
     [InlineData("run_subtask.md", "run")]
     [InlineData("create_decisions.md", "creation")]
     [InlineData("no_human.md", "none")]
+    [InlineData("challenge_1_reconstruction.md", "challenge")]
+    [InlineData("challenge_2_attack.md", "challenge")]
+    [InlineData("challenge_3_refutation.md", "challenge")]
+    [InlineData("challenge_4_resolution.md", "challenge")]
+    [InlineData("challenge_5_simplifier.md", "challenge")]
     public void AllowedTokens_MapsEachShippedFileToItsOwnLayer(string fileName, string layer)
     {
         var expected = layer switch
@@ -251,6 +273,7 @@ public sealed class PromptTemplateCatalogTests : IDisposable
             "base" => PromptVariables.KnownNames,
             "creation" => PromptVariables.SubtaskCreationNames,
             "run" => PromptVariables.SubtaskRunNames,
+            "challenge" => PromptVariables.ChallengeNames,
             _ => throw new ArgumentOutOfRangeException(nameof(layer)),
         };
 

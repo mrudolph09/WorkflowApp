@@ -100,9 +100,9 @@ public sealed class TaskTabOpenGateItemsTests : IDisposable
             UpdatedUtc = DateTimeOffset.UnixEpoch,
         };
 
-        foreach (var definition in PhaseCatalog.All)
+        foreach (var phase in PhasePipeline.For(ReviewMode.Review))
         {
-            state.Phases.Add(new TaskPhaseState(definition.Phase, PhaseStatus.Completed, DateTimeOffset.UnixEpoch));
+            state.Phases.Add(new TaskPhaseState(phase, PhaseStatus.Completed, DateTimeOffset.UnixEpoch));
         }
 
         return state;

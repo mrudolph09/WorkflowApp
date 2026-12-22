@@ -1,5 +1,7 @@
 ﻿using System.Diagnostics;
+using System.Globalization;
 using System.IO;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Workflow.Models;
@@ -90,7 +92,7 @@ public sealed class WorkflowOrchestrator : IWorkflowOrchestrator
     /// <remarks>Fixed alongside <see cref="SubtaskRunLauncher"/>: <c>yo</c> is Claude Code.</remarks>
     private const PromptSubmissionMode SubtaskRunSubmissionMode = PromptSubmissionMode.PositiveEvidence;
 
-    /// <summary>Prompt file of the decision pre-flight, which writes the task's <c>decisions.md</c> (B7).</summary>
+    /// <summary>Prompt file of the decision pre-flight, which completes the task's <c>decisions.md</c>.</summary>
     /// <remarks>Keyed by the same literal in <see cref="PromptTemplateCatalog"/>.</remarks>
     private const string DecisionsPromptFile = "create_decisions.md";
 
@@ -109,14 +111,20 @@ public sealed class WorkflowOrchestrator : IWorkflowOrchestrator
 
     /// <summary>Pasted into a session after its first stall, behind an Escape that interrupts whatever waits.</summary>
     private const string StallNudgePrompt =
-        "Es gibt keinen Menschen. Beende die Subtask jetzt: entscheide nach decisions.md oder schreibe " +
-        "status failed mit Grund, dann die Flag-Datei.";
+        "Es gibt keinen Menschen. Beende die Subtask jetzt: entscheide nach decisions.md oder nach der " +
+        "Entscheidungsregel und protokolliere die Entscheidung, oder schreibe status failed mit Grund, " +
+        "dann die Flag-Datei.";
 
-    /// <summary>Shown while a run holds for the user's approval of the task's decisions.</summary>
-    private const string DecisionsAwaitApprovalMessage = "Entscheidungen prüfen: decisions.md freigeben mit Play";
+    /// <summary>
+    /// The one line a Codex phase gets pasted instead of its prompt; <c>{0}</c> is the absolute path of
+    /// the file that holds the rendered prompt.
+    /// </summary>
+    private const string PromptFilePointerFormat =
+        "Read the file \"{0}\" completely and follow the instructions in it exactly. " +
+        "That file is your task prompt for this session; do not modify or delete it.";
 
-    /// <summary>Leads the hold's status line when Play met decisions that changed after they were shown.</summary>
-    private const string DecisionsChangedMessage = "decisions.md wurde geändert – erneut prüfen";
+    /// <summary><see cref="PromptFilePointerFormat"/>, parsed once.</summary>
+    private static readonly CompositeFormat PromptFilePointer = CompositeFormat.Parse(PromptFilePointerFormat);
 
     /// <summary>Pause between two attempts to read an attempted subtask's status payload.</summary>
     /// <remarks>
@@ -207,7 +215,7 @@ public sealed class WorkflowOrchestrator : IWorkflowOrchestrator
     private readonly TimeSpan _desktopJobPollInterval;
     private readonly StallPolicy _stall;
     private readonly IDesktopJobClock _clock;
-    private readonly bool _requireDecisionApproval;
+    private readonly bool _runDecisionPreflight;
     private readonly string _noHumanPromptPath;
 
     /// <summary>Creates the orchestrator.</summary>
@@ -243,12 +251,12 @@ public sealed class WorkflowOrchestrator : IWorkflowOrchestrator
     /// Phase sessions have a human at the keyboard and are never watched.
     /// </param>
     /// <param name="clock">
-    /// The stall watchdog's time source and poll wait, and the approval's timestamp. Defaults to the
+    /// The stall watchdog's time source and poll wait. Defaults to the
     /// desktop job runner's clock, or the system clock without one.
     /// </param>
-    /// <param name="requireDecisionApproval">
-    /// True - the default - runs the decision pre-flight (B7) and holds every subtask session until
-    /// the task's <c>decisions.md</c> is approved.
+    /// <param name="runDecisionPreflight">
+    /// True - the default - runs the decision pre-flight session after decomposition or when the task has no
+    /// <c>decisions.md</c>, or when <c>decisions.pending</c> shows an interrupted one. Nothing waits for an approval.
     /// </param>
     /// <param name="noHumanPromptPath">
     /// The system prompt every unattended session appends; defaults to
@@ -267,7 +275,7 @@ public sealed class WorkflowOrchestrator : IWorkflowOrchestrator
         TimeSpan? desktopJobPollInterval = null,
         StallPolicy? stall = null,
         IDesktopJobClock? clock = null,
-        bool requireDecisionApproval = true,
+        bool runDecisionPreflight = true,
         string? noHumanPromptPath = null)
     {
         _prompts = prompts;
@@ -282,7 +290,7 @@ public sealed class WorkflowOrchestrator : IWorkflowOrchestrator
         _desktopJobPollInterval = desktopJobPollInterval ?? DefaultDesktopJobPollInterval;
         _stall = stall ?? StallPolicy.Default;
         _clock = clock ?? desktopJobs?.Clock ?? new SystemDesktopJobClock();
-        _requireDecisionApproval = requireDecisionApproval;
+        _runDecisionPreflight = runDecisionPreflight;
         _noHumanPromptPath = noHumanPromptPath
             ?? Path.Combine(AppContext.BaseDirectory, "Prompt", NoHumanPromptFile);
     }
@@ -292,35 +300,75 @@ public sealed class WorkflowOrchestrator : IWorkflowOrchestrator
     {
         ArgumentNullException.ThrowIfNull(request);
 
-        if (!Enum.IsDefined(request.StartPhase))
+        // 1. The pipeline of the mode the tab shows now (WF_CHALLENGE spec 7.1). A start phase outside
+        // it - an undefined value, or a phase of the other mode - is rejected before anything happens.
+        var mode = CurrentMode(request);
+        var pipeline = PhasePipeline.For(mode);
+        var startIndex = IndexIn(pipeline, request.StartPhase);
+        if (startIndex < 0)
         {
-            throw new ArgumentOutOfRangeException(nameof(request));
+            throw new ArgumentOutOfRangeException(
+                nameof(request),
+                request.StartPhase,
+                $"The start phase is not part of the {mode} pipeline.");
         }
 
-        // The journal must never claim a phase is complete that THIS run has not run. Re-running
+        // 2. Invalidate before reset: reports of Review, ResolveReview and challenge phases being
+        // rerun go BEFORE the journal is touched. Recovery promotes a Pending phase whose report is
+        // newer than the retained predecessor's completion, so resetting first would open a window in
+        // which a crash lets recovery promote the very report this restart invalidates. An undeletable
+        // report stops the run here without resetting the journal. Reports of phases before the
+        // restart point and of phases outside the current pipeline are left alone.
+        for (var i = startIndex; i < pipeline.Count; i++)
+        {
+            if (pipeline[i] is WorkflowPhase.Review or WorkflowPhase.ResolveReview
+                || PhasePipeline.IsChallengePhase(pipeline[i]))
+            {
+                DeleteStaleReport(request.Paths, pipeline[i]);
+            }
+        }
+
+        // 3. The journal must never claim a phase is complete that THIS run has not run. Re-running
         // a finished task would otherwise leave the phases after Specification marked Completed
         // until the run reaches them, so a crash during Specification recovers a tab with every
         // later phase painted green; and a crash in the microsecond gap between
         // RecordPhase(N, Completed) and RecordPhase(N+1, Active) could let the next recovery skip
         // N+1 (SPEC section 7.4, D24).
-        ClearPhasesFrom(request.Paths, request.StartPhase);
+        ClearPhasesFrom(request.Paths, request.StartPhase, mode);
 
         try
         {
-            foreach (var definition in PhaseCatalog.All.Skip((int)request.StartPhase))
+            // 4. Run the start phase, then follow the pipeline one phase at a time.
+            var phase = request.StartPhase;
+            while (true)
             {
+                await RunPhaseAsync(request, PhaseCatalog.For(phase), cancellationToken);
+
+                if (PhasePipeline.Next(CurrentMode(request), phase) is null)
+                {
+                    break;
+                }
+
                 // One of the two places a pause acts (Workflow_LOAD_AND_PAUSE spec 6.3): between two
                 // phases. The other is between two sessions of an Implementation subtask run, in
                 // RunSubtaskLoopAsync. Never before the start phase - Start/Continue is the user
-                // asking for exactly that one - and never inside a session. The journal already
-                // reads "N Completed, N+1 Pending" here, so a crash or a close while held recovers
-                // at N+1, and the phase-N session stays live until RunPhaseAsync starts the next one.
-                if (definition.Phase != request.StartPhase && request.Pause is not null)
+                // asking for exactly that one - never after the last phase, and never inside a
+                // session. The journal already reads "N Completed, N+1 Pending" here, so a crash or a
+                // close while held recovers at N+1, and the phase-N session stays live until
+                // RunPhaseAsync starts the next one.
+                if (request.Pause is not null)
                 {
                     await request.Pause.WaitWhilePausedAsync(cancellationToken);
                 }
 
-                await RunPhaseAsync(request, definition, cancellationToken);
+                // Read the mode again AFTER the hold: the switch stays operable while Spezifikation
+                // runs and while the run is paused behind it (WF_CHALLENGE spec 7.1 step 4).
+                if (PhasePipeline.Next(CurrentMode(request), phase) is not { } next)
+                {
+                    break;
+                }
+
+                phase = next;
             }
         }
         finally
@@ -329,7 +377,23 @@ public sealed class WorkflowOrchestrator : IWorkflowOrchestrator
         }
     }
 
-    private void ClearPhasesFrom(TaskPaths paths, WorkflowPhase startPhase)
+    private static ReviewMode CurrentMode(WorkflowRunRequest request) =>
+        request.Mode?.Invoke() ?? ReviewMode.Review;
+
+    private static int IndexIn(IReadOnlyList<WorkflowPhase> pipeline, WorkflowPhase phase)
+    {
+        for (var i = 0; i < pipeline.Count; i++)
+        {
+            if (pipeline[i] == phase)
+            {
+                return i;
+            }
+        }
+
+        return -1;
+    }
+
+    private void ClearPhasesFrom(TaskPaths paths, WorkflowPhase startPhase, ReviewMode mode)
     {
         var existing = _state.TryLoad(paths);
         if (existing is null)
@@ -338,13 +402,48 @@ public sealed class WorkflowOrchestrator : IWorkflowOrchestrator
             return;
         }
 
-        // Phases BEFORE the start phase are left exactly as they are: on a resumed run their
-        // green indicators are the only record that they ever happened.
+        // Phases strictly BEFORE the start phase in the mode's pipeline are left exactly as they
+        // are: on a resumed run their green indicators are the only record that they ever happened.
+        // An entry of a phase outside that pipeline is never kept.
+        var pipeline = PhasePipeline.For(mode);
+        var kept = pipeline.Take(IndexIn(pipeline, startPhase)).ToHashSet();
         _state.ReplacePhases(
             paths,
-            [.. existing.Phases.Select(entry => (int)entry.Phase < (int)startPhase
+            [.. existing.Phases.Select(entry => kept.Contains(entry.Phase)
                 ? entry
                 : new TaskPhaseState(entry.Phase, PhaseStatus.Pending, null))]);
+    }
+
+    /// <summary>
+    /// The report a phase writes last and completes on, which an earlier run may have left behind;
+    /// null for a phase without one.
+    /// </summary>
+    private static string? StaleReport(TaskPaths paths, WorkflowPhase phase) => phase switch
+    {
+        WorkflowPhase.Simplifier or WorkflowPhase.ChallengeSimplifier => paths.SimplifiedAbsolute,
+        WorkflowPhase.Review => paths.ReviewAbsolute,
+        WorkflowPhase.ResolveReview => paths.ReviewResolutionAbsolute,
+        WorkflowPhase.Reconstruction => paths.ReconstructionAbsolute,
+        WorkflowPhase.Attack => paths.AttackAbsolute,
+        WorkflowPhase.Refutation => paths.RefutationAbsolute,
+        WorkflowPhase.ChallengeResolution => paths.ResolutionAbsolute,
+        _ => null,
+    };
+
+    /// <summary>
+    /// Deletes the phase's report left by an earlier run, if it has one. A report that cannot be
+    /// deleted would complete the phase at once, so it stops the run instead (SPEC section 7.1a).
+    /// </summary>
+    private static void DeleteStaleReport(TaskPaths paths, WorkflowPhase phase)
+    {
+        if (StaleReport(paths, phase) is not { } report || DeleteStaleFlag(report))
+        {
+            return;
+        }
+
+        throw new IOException(
+            $"Der Bericht '{report}' aus einem frueheren Lauf konnte nicht "
+            + "geloescht werden (schreibgeschuetzt oder geoeffnet). Bitte freigeben und den Workflow fortsetzen.");
     }
 
     private async Task RunPhaseAsync(
@@ -387,19 +486,16 @@ public sealed class WorkflowOrchestrator : IWorkflowOrchestrator
         // method rather than moving into RunSessionAsync because it is phase-specific; the baseline
         // is the very first statement of that method, so "before the baseline" still holds.
         // Unlike the done marker, a report that cannot be deleted stops the run: it would complete
-        // the phase at once and start Review on documents nobody simplified (SPEC section 7.1a).
-        if (definition.Phase == WorkflowPhase.Simplifier)
-        {
-            if (!DeleteStaleFlag(request.Paths.SimplifiedAbsolute))
-            {
-                throw new IOException(
-                    $"Der Bericht '{request.Paths.SimplifiedAbsolute}' aus einem frueheren Lauf konnte nicht "
-                    + "geloescht werden (schreibgeschuetzt oder geoeffnet). Bitte freigeben und den Workflow fortsetzen.");
-            }
-        }
-        else if (definition.Phase == WorkflowPhase.Implementation)
+        // the phase at once and start the next phase on documents nobody worked on (SPEC section
+        // 7.1a). Review and challenge reports were also invalidated before the journal reset;
+        // this check catches reports that appeared since, including after a mode toggle.
+        if (definition.Phase == WorkflowPhase.Implementation)
         {
             DeleteStaleFlag(request.Paths.DoneAbsolute);
+        }
+        else
+        {
+            DeleteStaleReport(request.Paths, definition.Phase);
         }
 
         await RunSessionAsync(
@@ -408,7 +504,9 @@ public sealed class WorkflowOrchestrator : IWorkflowOrchestrator
             request.Paths.WorkingDirectory,
             definition.Launcher,
             definition.PromptFile,
-            PromptVariables.For(request.Paths, request.TaskDescription),
+            PhasePipeline.IsChallengePhase(definition.Phase)
+                ? PromptVariables.ForChallenge(request.Paths, request.TaskDescription)
+                : PromptVariables.For(request.Paths, request.TaskDescription),
             definition.SubmissionMode,
             definition.Completion,
             request.Paths.TaskDirectory,
@@ -468,7 +566,7 @@ public sealed class WorkflowOrchestrator : IWorkflowOrchestrator
         if (!SubtaskLedger.IsDecomposed(tracking))
         {
             // Only a run that really decomposes says so: a reused index is reported by its counts
-            // below, so a decision hold never shows "Zerlegung läuft…".
+            // below, so a decision pre-flight on a reused index never shows "Zerlegung läuft…".
             request.SubtaskProgress?.Report(
                 new SubtaskProgress(SubtaskStage.Decomposing, 0, 0, 0, null, []));
 
@@ -477,6 +575,13 @@ public sealed class WorkflowOrchestrator : IWorkflowOrchestrator
             // an existing directory.
             Directory.CreateDirectory(tracking.TaskDirectory);
             DeleteStaleFlag(tracking.ResultAbsolute);
+
+            // A new index needs fresh decisions. Recorded before the decomposition session so that a
+            // crash or cancel between decomposition and pre-flight still repeats the pre-flight.
+            if (_runDecisionPreflight)
+            {
+                MarkPreflightPending(tracking);
+            }
 
             await RunDecompositionSessionAsync(request, tracking, cancellationToken);
             decomposed = true;
@@ -494,19 +599,18 @@ public sealed class WorkflowOrchestrator : IWorkflowOrchestrator
                 + "in Ausführungsreihenfolge.");
         }
 
-        // The index's counts, before anything can hold the run: the decision approval below may
-        // wait for the user, and the indicator must show the real progress meanwhile, not a
-        // Decomposing stage that is over - or never happened.
+        // The index's counts, before the pre-flight session starts: the indicator must show the real
+        // progress meanwhile, not a Decomposing stage that is over - or never happened.
         if (SubtaskLedger.TryRead(tracking) is { } snapshot)
         {
             PublishProgress(request, snapshot, null);
         }
 
-        // B7: nothing runs unattended on decisions the user has not approved. After decomposition,
+        // The decision pre-flight records decisions; it never waits for a person. After decomposition,
         // because a fresh index needs fresh decisions; before the loop, because its first session
         // is the first one that acts on them.
         var sessionEnded = decomposed;
-        if (_requireDecisionApproval)
+        if (_runDecisionPreflight)
         {
             sessionEnded |= await EnsureDecisionsAsync(request, tracking, decomposed, cancellationToken);
 
@@ -576,7 +680,7 @@ public sealed class WorkflowOrchestrator : IWorkflowOrchestrator
     /// <param name="request">The run parameters.</param>
     /// <param name="tracking">The task's tracking paths.</param>
     /// <param name="sessionEnded">
-    /// True when an Implementation session - the decomposition - has already ended in this run, so a pause
+    /// True when an Implementation session - the decomposition or the decision pre-flight - has already ended in this run, so a pause
     /// may hold even the first subtask.
     /// </param>
     /// <param name="cancellationToken">Cancels the loop and the session it is waiting on.</param>
@@ -707,19 +811,6 @@ public sealed class WorkflowOrchestrator : IWorkflowOrchestrator
 
                 // Re-read rather than run the entry chosen before the hold: a hold can last hours,
                 // and the tracking files may have changed meanwhile.
-                continue;
-            }
-
-            // B7: checked before EVERY session, not only once before the loop. decisions.md may be
-            // edited while a session runs, and an approval is only worth the files it was given for.
-            // Like the pause above, the entry is not yet attempted and the decision is re-read.
-            if (_requireDecisionApproval && !DecisionApproval.IsValid(tracking, request.Paths.TaskName))
-            {
-                if (!await HoldForDecisionApprovalAsync(request, tracking, cancellationToken))
-                {
-                    return;
-                }
-
                 continue;
             }
 
@@ -1452,21 +1543,24 @@ public sealed class WorkflowOrchestrator : IWorkflowOrchestrator
     }
 
     /// <summary>
-    /// The decision pre-flight (B7): makes sure the task has a <c>decisions.md</c> the user has
-    /// approved for exactly this index, before any subtask session runs.
+    /// The decision pre-flight: makes sure the task's <c>decisions.md</c> is completed by one unattended
+    /// session before any subtask session runs. Nothing waits for an approval.
     /// </summary>
     /// <param name="request">The run parameters.</param>
     /// <param name="tracking">The task's tracking paths.</param>
     /// <param name="decomposed">True when this run has just written a new index.</param>
-    /// <param name="cancellationToken">Cancels the session and the hold.</param>
+    /// <param name="cancellationToken">Cancels the session.</param>
     /// <returns>True when a pre-flight session ran.</returns>
-    /// <exception cref="SubtaskConfigurationException">The pre-flight session left no <c>decisions.md</c>.</exception>
+    /// <exception cref="SubtaskConfigurationException">
+    /// A marker could not be written or deleted, the session left no <c>decisions.md</c>, or it ended
+    /// without writing <c>decisions.done</c> (stall kill, cancelled session).
+    /// </exception>
     /// <remarks>
-    /// A missing <c>decisions.md</c>, or a new index, regenerates the decisions; any earlier approval
-    /// and any earlier <c>decisions.md</c> are deleted first, the latter so the watcher's
-    /// <see cref="CompletionRule.FilesExist"/> cannot be met by the old file. A <c>decisions.md</c>
-    /// that exists - written by hand, or by an earlier run - is never regenerated: it only needs the
-    /// approval.
+    /// The session runs after a decomposition, when <c>decisions.md</c> is missing, and while the
+    /// application-owned <c>decisions.pending</c> marker exists - that marker is what makes Continue repeat an
+    /// interrupted pre-flight, because <c>decisions.md</c> is completed, never deleted. The session ends on the
+    /// non-empty <c>decisions.done</c> marker, which is the only completion evidence. A legacy task (index and
+    /// <c>decisions.md</c>, no pending marker) never gets an extra session.
     /// </remarks>
     private async Task<bool> EnsureDecisionsAsync(
         WorkflowRunRequest request,
@@ -1476,10 +1570,16 @@ public sealed class WorkflowOrchestrator : IWorkflowOrchestrator
     {
         var sessionRan = false;
 
-        if (decomposed || !DecisionApproval.HasDecisions(tracking))
+        if (decomposed || !HasDecisions(tracking) || PreflightPending(tracking))
         {
-            DeleteStaleFlag(DecisionApproval.ApprovalFile(tracking));
-            DeleteStaleFlag(DecisionApproval.DecisionsFile(tracking));
+            MarkPreflightPending(tracking);
+
+            if (!DeleteStaleFlag(tracking.DecisionsDoneFile))
+            {
+                throw new SubtaskConfigurationException(
+                    $"Die Markierung '{tracking.DecisionsDoneFile}' aus einem frueheren Lauf konnte nicht geloescht werden "
+                    + "(schreibgeschuetzt oder geoeffnet). Bitte freigeben und den Workflow fortsetzen.");
+            }
 
             await RunDecisionsSessionAsync(request, tracking, cancellationToken);
             sessionRan = true;
@@ -1490,100 +1590,74 @@ public sealed class WorkflowOrchestrator : IWorkflowOrchestrator
             }
 
             // Re-read from disk for the reason RunSubtaskImplementationAsync gives for the index.
-            if (!DecisionApproval.HasDecisions(tracking))
+            if (!HasDecisions(tracking))
             {
                 throw new SubtaskConfigurationException(
-                    $"Die Entscheidungsdatei '{DecisionApproval.DecisionsFile(tracking)}' wurde nicht erzeugt. "
+                    $"Die Entscheidungsdatei '{tracking.DecisionsFile}' wurde nicht erzeugt. "
                     + "Lege sie an oder setze den Workflow fort, um sie erneut erzeugen zu lassen.");
             }
-        }
 
-        if (!DecisionApproval.IsValid(tracking, request.Paths.TaskName))
-        {
-            await HoldForDecisionApprovalAsync(request, tracking, cancellationToken);
+            // A confirmed stall kill returns normally, so only the marker proves the session finished.
+            if (!HasDoneMarker(tracking))
+            {
+                throw new SubtaskConfigurationException(
+                    $"Die Vorab-Session hat '{tracking.DecisionsDoneFile}' nicht geschrieben (angehalten oder abgebrochen). "
+                    + "decisions.md bleibt erhalten; setze den Workflow fort, um die Vorab-Session erneut auszufuehren.");
+            }
+
+            // A failed delete only makes the next run repeat an idempotent pre-flight.
+            DeleteStaleFlag(tracking.DecisionsPendingFile);
         }
 
         return sessionRan;
     }
 
-    /// <summary>
-    /// Holds the run on the pause gate until the user approves the decisions with Play, then records
-    /// the approval for exactly the hashes the hold showed - unless the files changed meanwhile, in
-    /// which case nothing is approved and the hold is shown again.
-    /// </summary>
-    /// <param name="request">The run parameters.</param>
+    /// <summary>Reports whether the task's <c>decisions.md</c> exists and is not empty.</summary>
     /// <param name="tracking">The task's tracking paths.</param>
-    /// <param name="cancellationToken">Ends the hold with an <see cref="OperationCanceledException"/>.</param>
-    /// <returns>False when the user asked to finish the task instead; nothing is approved then.</returns>
-    /// <exception cref="SubtaskConfigurationException">The run has no pause gate, so there is no Play to approve with.</exception>
-    /// <remarks>
-    /// The run pauses the gate itself - the tab follows through <see cref="PhasePauseGate.Paused"/> and
-    /// offers Play - and holds exactly like a pause between two sessions. A Play while
-    /// <c>decisions.md</c> is missing approves nothing and holds again.
-    /// </remarks>
-    private async Task<bool> HoldForDecisionApprovalAsync(
-        WorkflowRunRequest request,
-        SubtaskPaths tracking,
-        CancellationToken cancellationToken)
+    private static bool HasDecisions(SubtaskPaths tracking)
     {
-        var pause = request.Pause
-            ?? throw new SubtaskConfigurationException(
-                $"Die Entscheidungen in '{DecisionApproval.DecisionsFile(tracking)}' sind nicht freigegeben, "
-                + "und dieser Lauf kann nicht auf eine Freigabe warten.");
+        var file = new FileInfo(tracking.DecisionsFile);
+        return file.Exists && file.Length > 0;
+    }
 
-        var changedSinceShown = false;
+    /// <summary>Reports whether the pre-flight's <c>decisions.done</c> marker exists and is not empty.</summary>
+    /// <param name="tracking">The task's tracking paths.</param>
+    private static bool HasDoneMarker(SubtaskPaths tracking)
+    {
+        var file = new FileInfo(tracking.DecisionsDoneFile);
+        return file.Exists && file.Length > 0;
+    }
 
-        while (!DecisionApproval.IsValid(tracking, request.Paths.TaskName))
+    /// <summary>Reports whether an earlier pre-flight is still outstanding.</summary>
+    /// <param name="tracking">The task's tracking paths.</param>
+    private static bool PreflightPending(SubtaskPaths tracking) => File.Exists(tracking.DecisionsPendingFile);
+
+    /// <summary>Writes the <c>decisions.pending</c> marker; only its existence matters.</summary>
+    /// <param name="tracking">The task's tracking paths.</param>
+    /// <exception cref="SubtaskConfigurationException">The marker could not be written.</exception>
+    private static void MarkPreflightPending(SubtaskPaths tracking)
+    {
+        try
         {
-            // What the user is shown is what Play approves - never the files as they are at Play.
-            var shown = DecisionApproval.Capture(tracking);
-
-            pause.Pause();
-            request.LauncherStatus?.Report(AwaitApprovalMessage(shown, changedSinceShown));
-
-            try
-            {
-                await HoldWhilePausedAsync(request, cancellationToken);
-            }
-            finally
-            {
-                request.LauncherStatus?.Report(null);
-            }
-
-            if (ManualCompletionRequested(request.ManualSignal))
-            {
-                return false;
-            }
-
-            // Changed between the hold being shown and Play: nothing is approved, the hold returns
-            // with the new hash and says why.
-            changedSinceShown = shown is not null
-                && !DecisionApproval.TryApprove(tracking, request.Paths.TaskName, shown, _clock.UtcNow);
+            File.WriteAllText(tracking.DecisionsPendingFile, "pending");
         }
-
-        return true;
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            throw new SubtaskConfigurationException(
+                $"Die Datei '{tracking.DecisionsPendingFile}' konnte nicht geschrieben werden "
+                + "(schreibgeschuetzt oder geoeffnet). Bitte freigeben und den Workflow fortsetzen.",
+                exception);
+        }
     }
 
-    /// <summary>The hold's status line, naming the first hex digits of the decisions it shows.</summary>
-    /// <param name="shown">The hashes shown; null while <c>decisions.md</c> or the index is missing.</param>
-    /// <param name="changedSinceShown">True when the previous hold's Play met changed files.</param>
-    private static string AwaitApprovalMessage(DecisionSnapshot? shown, bool changedSinceShown)
-    {
-        var message = shown is null
-            ? DecisionsAwaitApprovalMessage
-            : $"Entscheidungen prüfen (decisions.md {shown.ShortDecisionsHash}…): freigeben mit Play";
-
-        return changedSinceShown ? $"{DecisionsChangedMessage}. {message}" : message;
-    }
-
-    /// <summary>Runs the one pre-flight session that writes the task's <c>decisions.md</c>.</summary>
+    /// <summary>Runs the one pre-flight session that completes the task's <c>decisions.md</c>.</summary>
     /// <param name="request">The run parameters.</param>
     /// <param name="tracking">The task's tracking paths, supplying the absolute prompt tokens.</param>
     /// <param name="cancellationToken">Cancels the session.</param>
     /// <remarks>
     /// Shaped like <see cref="RunDecompositionSessionAsync"/>: the product working directory, the
-    /// decomposition token set, and a watcher on the tracking task folder whose evidence is a
-    /// non-empty <c>decisions.md</c>. A stalled session is simply killed; the missing file is then
+    /// decomposition token set, and a watcher on the tracking task folder whose evidence is the non-empty
+    /// <c>decisions.done</c> marker. A stalled session is simply killed; the missing marker is then
     /// the caller's error.
     /// </remarks>
     private async Task RunDecisionsSessionAsync(
@@ -1602,7 +1676,7 @@ public sealed class WorkflowOrchestrator : IWorkflowOrchestrator
             DecisionsSubmissionMode,
             CompletionRule.FilesExist,
             tracking.TaskDirectory,
-            [DecisionApproval.DecisionsFile(tracking)],
+            [tracking.DecisionsDoneFile],
             request.LauncherStatus,
             _stall,
             afterStallKill: null,
@@ -1961,6 +2035,8 @@ public sealed class WorkflowOrchestrator : IWorkflowOrchestrator
             _debounce,
             _pollInterval);
 
+        string? promptFilePath = null;
+
         try
         {
             terminal.ClearScreen();
@@ -1994,13 +2070,22 @@ public sealed class WorkflowOrchestrator : IWorkflowOrchestrator
             // user has asked to stop is worse than skipping a prompt (design issue 6b).
             if (mayPaste && !ManualCompletionRequested(manualSignal))
             {
-                await SendPromptAsync(
-                    terminal,
-                    manualSignal,
-                    _prompts.Render(promptFile, substitutions),
-                    submissionMode,
-                    launcherStatus,
-                    cancellationToken);
+                var prompt = _prompts.Render(promptFile, substitutions);
+
+                // Codex on Windows receives a paste as keystrokes and can take a line end as Enter, which
+                // splits a multi-line prompt into several messages (WF_REVIEWFIX spec 3.4). It gets the
+                // prompt as a file and one line that points to it.
+                if (submissionMode == PromptSubmissionMode.RetryUntilEvidence)
+                {
+                    // Not below AppStorage.Root: an agent session is never pointed there (AppStorage).
+                    var directory = Path.Combine(Path.GetTempPath(), "Workflow", "prompts");
+                    Directory.CreateDirectory(directory);
+                    promptFilePath = Path.Combine(directory, Guid.NewGuid().ToString("N") + ".md");
+                    await File.WriteAllTextAsync(promptFilePath, prompt, cancellationToken);
+                    prompt = string.Format(CultureInfo.InvariantCulture, PromptFilePointer, promptFilePath);
+                }
+
+                await SendPromptAsync(terminal, manualSignal, prompt, submissionMode, launcherStatus, cancellationToken);
             }
 
             // Every phase now has an artefact condition; the manual signal is the escape hatch for
@@ -2060,6 +2145,12 @@ public sealed class WorkflowOrchestrator : IWorkflowOrchestrator
         }
         finally
         {
+            // The session is over; nothing reads the prompt file again.
+            if (promptFilePath is not null)
+            {
+                DeleteStaleFlag(promptFilePath);
+            }
+
             // A warning about this session's prompt describes nothing once the session is over -
             // whether it ended on its artefacts, the user's signal, cancellation or an exception.
             launcherStatus?.Report(null);
@@ -2171,8 +2262,13 @@ public sealed class WorkflowOrchestrator : IWorkflowOrchestrator
             WorkflowPhase.Specification => [paths.SpecAbsolute, paths.PlanAbsolute],
             WorkflowPhase.Simplifier => [paths.SimplifiedAbsolute],
             WorkflowPhase.Review => [paths.ReviewAbsolute],
-            WorkflowPhase.ResolveReview => [paths.SpecAbsolute, paths.PlanAbsolute],
+            WorkflowPhase.ResolveReview => [paths.ReviewResolutionAbsolute],
             WorkflowPhase.Implementation => [paths.DoneAbsolute],
+            WorkflowPhase.Reconstruction => [paths.ReconstructionAbsolute],
+            WorkflowPhase.Attack => [paths.AttackAbsolute],
+            WorkflowPhase.Refutation => [paths.RefutationAbsolute],
+            WorkflowPhase.ChallengeResolution => [paths.ResolutionAbsolute],
+            WorkflowPhase.ChallengeSimplifier => [paths.SimplifiedAbsolute],
             _ => [],
         };
 
@@ -2400,11 +2496,9 @@ public sealed class WorkflowOrchestrator : IWorkflowOrchestrator
             return;
         }
 
-        // Taken BEFORE the call: the launcher can redraw before SendPaste has even returned.
-        var outputBeforePaste = terminal.OutputCount;
         terminal.SendPaste(prompt);
 
-        var landed = await WaitForPasteToLandAsync(terminal, manualSignal, outputBeforePaste, cancellationToken);
+        var landed = await WaitForPasteToLandAsync(terminal, manualSignal, prompt, cancellationToken);
         if (ManualCompletionRequested(manualSignal))
         {
             return;
@@ -2617,7 +2711,10 @@ public sealed class WorkflowOrchestrator : IWorkflowOrchestrator
     private static bool HasReturnMarker(string screen) =>
         ContainsMarker(screen, ReturnMarkerPrefix, string.Empty);
 
-    /// <summary>Waits, boundedly, until the paste has demonstrably reached the launcher.</summary>
+    /// <summary>
+    /// Waits, boundedly, until the paste has demonstrably reached the launcher: on a collapsed-paste
+    /// chip, or on output since the paste followed by a quiet period (the Claude rule).
+    /// </summary>
     /// <param name="terminal">The session's terminal.</param>
     /// <param name="manualSignal">Ends the wait when the user completes the phase.</param>
     /// <param name="outputBeforePaste">The terminal's output count taken just before the paste.</param>
@@ -2627,10 +2724,75 @@ public sealed class WorkflowOrchestrator : IWorkflowOrchestrator
     /// false when <see cref="AutoAnswerRuleSet.PasteSettleTimeoutMs"/> passes without either, or the
     /// user completed the phase.
     /// </returns>
-    private async Task<bool> WaitForPasteToLandAsync(
+    private Task<bool> WaitForPasteToLandAsync(
         ITerminalController terminal,
         ManualPhaseSignal manualSignal,
         long outputBeforePaste,
+        CancellationToken cancellationToken) =>
+        WaitForPasteToLandAsync(
+            terminal,
+            manualSignal,
+            _ => terminal.OutputCount != outputBeforePaste,
+            cancellationToken);
+
+    /// <summary>
+    /// Waits, boundedly, until the paste has demonstrably reached the launcher: on a collapsed-paste
+    /// chip, or on the whole pasted text on screen followed by a quiet period (the Codex rule).
+    /// </summary>
+    /// <param name="terminal">The session's terminal.</param>
+    /// <param name="manualSignal">Ends the wait when the user completes the phase.</param>
+    /// <param name="pasted">The text that was pasted.</param>
+    /// <param name="cancellationToken">Cancels the wait.</param>
+    /// <returns>
+    /// True on a collapsed-paste chip, or when the screen shows all of <paramref name="pasted"/> and
+    /// output has stopped; false when <see cref="AutoAnswerRuleSet.PasteSettleTimeoutMs"/> passes
+    /// without either, or the user completed the phase.
+    /// </returns>
+    private Task<bool> WaitForPasteToLandAsync(
+        ITerminalController terminal,
+        ManualPhaseSignal manualSignal,
+        string pasted,
+        CancellationToken cancellationToken) =>
+        WaitForPasteToLandAsync(
+            terminal,
+            manualSignal,
+            screen => ShowsWholePaste(screen, pasted),
+            cancellationToken);
+
+    /// <summary>Whether the screen shows all of the pasted text, however the composer wrapped it.</summary>
+    /// <param name="screen">The frame to judge.</param>
+    /// <param name="pasted">The text that was pasted.</param>
+    /// <returns>True when every ASCII letter and digit of <paramref name="pasted"/> appears in order on the screen.</returns>
+    /// <remarks>
+    /// Only ASCII letters and digits are compared: the composer wraps the text, also inside a path and
+    /// without a space, and the rendering of non-ASCII characters must not decide. Output followed by
+    /// silence is not enough for Codex: it types even one line over seconds (WF_REVIEWFIX spec 3.5), so
+    /// an Enter sent at the first pause would hit a partial prompt.
+    /// </remarks>
+    private static bool ShowsWholePaste(string screen, string pasted) =>
+        LettersAndDigits(screen).Contains(LettersAndDigits(pasted), StringComparison.Ordinal);
+
+    /// <summary>The ASCII letters and digits of <paramref name="text"/>, in order.</summary>
+    /// <param name="text">The text to reduce.</param>
+    /// <returns>The characters of <paramref name="text"/> that are ASCII letters or digits.</returns>
+    private static string LettersAndDigits(string text) =>
+        string.Concat(text.Where(char.IsAsciiLetterOrDigit));
+
+    /// <summary>The shared wait behind both <c>WaitForPasteToLandAsync</c> overloads.</summary>
+    /// <param name="terminal">The session's terminal.</param>
+    /// <param name="manualSignal">Ends the wait when the user completes the phase.</param>
+    /// <param name="landedWithoutChip">Whether a screen shows a paste that was not collapsed into a chip.</param>
+    /// <param name="cancellationToken">Cancels the wait.</param>
+    /// <returns>
+    /// True on a collapsed-paste chip, or when <paramref name="landedWithoutChip"/> holds and output
+    /// has been quiet for the paste quiet period; false when
+    /// <see cref="AutoAnswerRuleSet.PasteSettleTimeoutMs"/> passes without either, or the user
+    /// completed the phase.
+    /// </returns>
+    private async Task<bool> WaitForPasteToLandAsync(
+        ITerminalController terminal,
+        ManualPhaseSignal manualSignal,
+        Func<string, bool> landedWithoutChip,
         CancellationToken cancellationToken)
     {
         var quietPeriod = TimeSpan.FromMilliseconds(_autoAnswer.RuleSet.PasteQuietPeriodMs);
@@ -2648,11 +2810,11 @@ public sealed class WorkflowOrchestrator : IWorkflowOrchestrator
 
             var screen = await terminal.SnapshotAsync(SnapshotLines, cancellationToken);
 
-            // The chip proves the bracketed paste arrived. A short prompt is never collapsed, so its
-            // own redraw, once it has stopped, is the evidence instead. Silence alone never is: it is
-            // also exactly what a paste still on its way looks like.
+            // The chip proves the bracketed paste arrived. A short prompt is never collapsed, so the
+            // caller's own check, once output has stopped, is the evidence instead. Silence alone never
+            // is: it is also exactly what a paste still on its way looks like.
             if (_autoAnswer.IsPastePending(screen)
-                || (terminal.OutputCount != outputBeforePaste
+                || (landedWithoutChip(screen)
                     && DateTimeOffset.UtcNow - terminal.LastOutputUtc >= quietPeriod))
             {
                 return true;
