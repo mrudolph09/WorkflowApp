@@ -2639,9 +2639,15 @@ public sealed partial class WorkflowOrchestratorTests : IDisposable
 
     // Every token the decomposition set supplies is present, so a variable builder that dropped one
     // would throw PromptTemplateException instead of quietly rendering a shorter prompt.
-    private void WriteDecompositionPrompt() => File.WriteAllText(
-        Path.Combine(_promptDir, DecompositionPromptFile),
-        "ZERLEGUNG {tasktitel} | {workflow_path} | {task_path} | {subtask_path} | {spec_path} | {plan_path}");
+    private void WriteDecompositionPrompt()
+    {
+        File.WriteAllText(
+            Path.Combine(_promptDir, DecompositionPromptFile),
+            "ZERLEGUNG {tasktitel} | {workflow_path} | {task_path} | {subtask_path} | {spec_path} | {plan_path}");
+        File.WriteAllText(
+            Path.Combine(_promptDir, "create_subtasks_area.md"),
+            "REGELN {tasktitel} | {task_path} | {subtask_path} | {decomposition_path} | {spec_path} | {plan_path}");
+    }
 
     private WorkflowRunRequest CreateSubtaskRequest(
         FakeTerminalController terminal,
@@ -2781,7 +2787,7 @@ public sealed partial class WorkflowOrchestratorTests : IDisposable
         Assert.Contains("ZERLEGUNG", terminal.Pasted[4], StringComparison.Ordinal);
         Assert.Contains(tracking.WorkflowDirectory, terminal.Pasted[4], StringComparison.Ordinal);
 
-        WriteIndex(tracking, "ST-001-alpha");
+        PublishDecomposition(tracking, _paths, "ST-001-alpha");
         await run;
 
         // Exactly one capture, although the run touches the member twice: once in the phase-4
@@ -2868,6 +2874,85 @@ public sealed partial class WorkflowOrchestratorTests : IDisposable
 
     /// <summary>An entry with an explicitly empty dependency list: it runs whatever came before.</summary>
     private static string Independent(string title) => $$"""{"title":"{{title}}","dependsOn":[]}""";
+
+    /// <summary>
+    /// Ends a decomposition the way the agent does: a plan of <c>titles.Length + 1</c> lines, the working files
+    /// the gate reads and, last, the index candidate. Title <c>i</c> covers plan line <c>i + 2</c>; line 1 is
+    /// covered by <c>plan-global.json</c>.
+    /// </summary>
+    /// <remarks>
+    /// A description or status a test staged is kept. A folder without a description gets one and a
+    /// <c>complete</c> status, so the loop has nothing to run for it - before the gate, such a title was simply
+    /// skipped for its missing description.
+    /// </remarks>
+    private static void PublishDecomposition(SubtaskPaths tracking, TaskPaths paths, params string[] titles) =>
+        PublishDecompositionWithManifest(tracking, paths, titles.Length, titles);
+
+    /// <summary>
+    /// As <see cref="PublishDecomposition"/>, but the manifest lists only the first
+    /// <paramref name="manifestEntries"/> titles and their plan lines.
+    /// </summary>
+    private static void PublishDecompositionWithManifest(
+        SubtaskPaths tracking,
+        TaskPaths paths,
+        int manifestEntries,
+        string[] titles)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(paths.PlanAbsolute)!); // a file path always has a parent
+        File.WriteAllLines(
+            paths.PlanAbsolute,
+            new[] { "# Plan" }.Concat(titles.Select((title, i) => $"- Schritt {i + 1}: {title}")));
+
+        var areas = Path.Combine(tracking.DecompositionDirectory, "areas");
+        Directory.CreateDirectory(areas);
+        File.WriteAllText(
+            Path.Combine(tracking.DecompositionDirectory, "plan-global.json"),
+            """{"planLines":["1-1"]}""");
+        var entries = string.Join(
+            ",",
+            titles.Take(manifestEntries).Select((title, i) => $$"""{"title":"{{title}}","planLines":"{{i + 2}}-{{i + 2}}"}"""));
+        File.WriteAllText(
+            Path.Combine(areas, "1.batch-1.json"),
+            $$"""{"area":"1","batch":1,"subtasks":[{{entries}}],"nextPlanLine":null,"nextNumber":{{manifestEntries + 1}}}""");
+
+        foreach (var title in titles)
+        {
+            StageDescriptionUnlessPresent(tracking, title);
+        }
+
+        File.WriteAllText(tracking.DecompositionCandidateFile, CandidateJson(titles));
+    }
+
+    /// <summary>The index candidate <see cref="PublishDecomposition"/> writes, byte for byte.</summary>
+    private static string CandidateJson(params string[] titles) =>
+        $$"""{"version":2,"task":"demo","subtasks":[{{string.Join(",", titles.Select(Chained))}}]}""";
+
+    private static void StageDescriptionUnlessPresent(SubtaskPaths tracking, string title)
+    {
+        if (File.Exists(tracking.SubtaskMarkdown(title)))
+        {
+            return;
+        }
+
+        Directory.CreateDirectory(tracking.SubtaskDirectory(title));
+        File.WriteAllText(tracking.SubtaskMarkdown(title), $"# {title} - Beschreibung aus der Zerlegung.");
+        if (!File.Exists(tracking.SubtaskStatusFile(title)))
+        {
+            File.WriteAllText(tracking.SubtaskStatusFile(title), """{"status":"complete"}""");
+        }
+    }
+
+    /// <summary>Asks for another decomposition session after real progress: a journal line, then the marker.</summary>
+    private static void WriteContinueMarker(SubtaskPaths tracking)
+    {
+        Directory.CreateDirectory(tracking.DecompositionDirectory);
+        File.AppendAllText(tracking.DecompositionJournalFile, "- Bereich erledigt\n");
+        WriteContinueMarkerWithoutProgress(tracking);
+    }
+
+    /// <summary>Asks for another decomposition session without touching the journal.</summary>
+    private static void WriteContinueMarkerWithoutProgress(SubtaskPaths tracking) =>
+        File.WriteAllText(tracking.DecompositionContinueFile, "weiter");
 
     private static void StageSubtask(SubtaskPaths tracking, string title, string? status)
     {
@@ -3013,11 +3098,159 @@ public sealed partial class WorkflowOrchestratorTests : IDisposable
         await Task.Delay(200, cts.Token);
         Assert.False(run.IsCompleted);
 
-        WriteIndex(tracking, "ST-001-alpha", "ST-002-beta");
+        PublishDecomposition(tracking, _paths, "ST-001-alpha", "ST-002-beta");
         await run;
 
         Assert.Single(terminal.StartedSessions);
         Assert.Single(terminal.Pasted);
+    }
+
+    [Fact]
+    public async Task PhaseFour_FreshDecomposition_WritesTheRenderedAreaRulesBeforeThePrompt()
+    {
+        // Arrange
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var tracking = new SubtaskPaths(CreateTrackingRepository(withTemplateMarker: true), _paths.TaskName);
+        WriteDecompositionPrompt();
+
+        var terminal = new FakeTerminalController();
+        terminal.ReadyGate.SetResult();
+        var signal = new ManualPhaseSignal();
+
+        // Act
+        var run = CreateOrchestrator().RunAsync(
+            CreateSubtaskRequest(terminal, signal, tracking.WorkflowDirectory), cts.Token);
+        await WaitUntil(() => terminal.Pasted.Count >= 1, cts.Token);
+        var rules = await File.ReadAllTextAsync(tracking.DecompositionRulesFile, cts.Token);
+        PublishDecomposition(tracking, _paths, "ST-001-alpha");
+        await run;
+
+        // Assert
+        Assert.StartsWith("REGELN ", rules, StringComparison.Ordinal);
+        Assert.Contains(tracking.TaskDirectory, rules, StringComparison.Ordinal);
+        Assert.Contains(tracking.DecompositionDirectory, rules, StringComparison.Ordinal);
+        Assert.Empty(Regex.Matches(rules, @"\{[A-Za-z_][A-Za-z0-9_]*\}"));
+    }
+
+    [Fact]
+    public async Task PhaseFour_FreshDecomposition_ClearsALeftoverWorkingFolder()
+    {
+        // Arrange
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var tracking = new SubtaskPaths(CreateTrackingRepository(withTemplateMarker: true), _paths.TaskName);
+        WriteDecompositionPrompt();
+        var journal = Path.Combine(tracking.DecompositionDirectory, "journal.md");
+        var area = Path.Combine(tracking.DecompositionDirectory, "areas", "1.md");
+        Directory.CreateDirectory(Path.GetDirectoryName(area)!); // a file path always has a parent
+        await File.WriteAllTextAsync(journal, "alt", cts.Token);
+        await File.WriteAllTextAsync(area, "alt", cts.Token);
+        await File.WriteAllTextAsync(tracking.DecompositionCandidateFile, "alt", cts.Token);
+
+        var terminal = new FakeTerminalController();
+        terminal.ReadyGate.SetResult();
+        var signal = new ManualPhaseSignal();
+
+        // Act
+        var run = CreateOrchestrator().RunAsync(
+            CreateSubtaskRequest(terminal, signal, tracking.WorkflowDirectory), cts.Token);
+        await WaitUntil(() => terminal.Pasted.Count >= 1, cts.Token);
+        var journalExists = File.Exists(journal);
+        var areaExists = File.Exists(area);
+        var candidateExists = File.Exists(tracking.DecompositionCandidateFile);
+        var rulesExist = File.Exists(tracking.DecompositionRulesFile);
+        PublishDecomposition(tracking, _paths, "ST-001-alpha");
+        await run;
+
+        // Assert
+        Assert.False(journalExists);
+        Assert.False(areaExists);
+        Assert.False(candidateExists);
+        Assert.True(rulesExist);
+    }
+
+    [Fact]
+    public async Task PhaseFour_FreshDecomposition_LeavesTheSubtasksFolderAlone()
+    {
+        // Arrange
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var tracking = new SubtaskPaths(CreateTrackingRepository(withTemplateMarker: true), _paths.TaskName);
+        WriteDecompositionPrompt();
+        var subtask = tracking.SubtaskDirectory("ST-001-alpha");
+        Directory.CreateDirectory(subtask);
+        var status = Path.Combine(subtask, "status.json");
+        await File.WriteAllTextAsync(status, """{"status":"complete"}""", cts.Token);
+        await File.WriteAllTextAsync(Path.Combine(subtask, "result.json"), "kein JSON, aber nicht leer", cts.Token);
+
+        var terminal = new FakeTerminalController();
+        terminal.ReadyGate.SetResult();
+        var signal = new ManualPhaseSignal();
+
+        // Act
+        var run = CreateOrchestrator().RunAsync(
+            CreateSubtaskRequest(terminal, signal, tracking.WorkflowDirectory), cts.Token);
+        await WaitUntil(() => terminal.Pasted.Count >= 1, cts.Token);
+        var content = File.Exists(status) ? await File.ReadAllTextAsync(status, cts.Token) : null;
+        PublishDecomposition(tracking, _paths, "ST-001-alpha");
+        await run;
+
+        // Assert
+        Assert.Equal("""{"status":"complete"}""", content);
+    }
+
+    [Fact]
+    public async Task PhaseFour_ReadableIndex_LeavesTheWorkingFolderUntouched()
+    {
+        // Arrange
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var tracking = new SubtaskPaths(CreateTrackingRepository(withTemplateMarker: true), _paths.TaskName);
+        WriteDecompositionPrompt();
+        WriteIndex(tracking, "ST-001-alpha");
+        StageSubtask(tracking, "ST-001-alpha", "complete");
+        var journal = Path.Combine(tracking.DecompositionDirectory, "journal.md");
+        Directory.CreateDirectory(tracking.DecompositionDirectory);
+        await File.WriteAllTextAsync(journal, "alt", cts.Token);
+
+        var terminal = new FakeTerminalController();
+        terminal.ReadyGate.SetResult();
+        var signal = new ManualPhaseSignal();
+
+        // Act
+        await CreateOrchestrator().RunAsync(
+            CreateSubtaskRequest(terminal, signal, tracking.WorkflowDirectory), cts.Token);
+
+        // Assert
+        Assert.True(File.Exists(journal));
+        Assert.False(File.Exists(tracking.DecompositionRulesFile));
+    }
+
+    [Fact]
+    public async Task PhaseFour_LockedWorkingFolder_SurfacesTheGermanErrorAndStartsNoSession()
+    {
+        // Arrange
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var tracking = new SubtaskPaths(CreateTrackingRepository(withTemplateMarker: true), _paths.TaskName);
+        WriteDecompositionPrompt();
+        var journal = Path.Combine(tracking.DecompositionDirectory, "journal.md");
+        Directory.CreateDirectory(tracking.DecompositionDirectory);
+        await File.WriteAllTextAsync(journal, "alt", cts.Token);
+
+        var terminal = new FakeTerminalController();
+        terminal.ReadyGate.SetResult();
+        var signal = new ManualPhaseSignal();
+        using var held = new FileStream(journal, FileMode.Open, FileAccess.Read, FileShare.None);
+
+        // Act
+        var error = await Assert.ThrowsAsync<SubtaskConfigurationException>(
+            () => CreateOrchestrator().RunAsync(
+                CreateSubtaskRequest(terminal, signal, tracking.WorkflowDirectory), cts.Token));
+
+        // Assert
+        Assert.Contains(tracking.DecompositionDirectory, error.ValidationMessage, StringComparison.Ordinal);
+        Assert.Empty(terminal.StartedSessions);
+        Assert.Contains(
+            _state.Recorded, r => r.Phase == WorkflowPhase.Implementation && r.Status == PhaseStatus.Active);
+        Assert.DoesNotContain(
+            _state.Recorded, r => r.Phase == WorkflowPhase.Implementation && r.Status == PhaseStatus.Completed);
     }
 
     [Fact]
@@ -3049,7 +3282,7 @@ public sealed partial class WorkflowOrchestratorTests : IDisposable
         await Task.Delay(200, cts.Token);
         Assert.False(run.IsCompleted);
 
-        WriteIndex(tracking, "ST-001-alpha");
+        PublishDecomposition(tracking, _paths, "ST-001-alpha");
         await run;
 
         Assert.Single(terminal.StartedSessions);
@@ -3088,7 +3321,9 @@ public sealed partial class WorkflowOrchestratorTests : IDisposable
     public async Task PhaseFour_DecompositionPublishesAnUnusableIndex_SurfacesTheGermanErrorAndStaysRecoverable()
     {
         // Requirement 2.9: the flag arrived, so the session ends - but it carries no order, which
-        // is the user-fixable error rather than a silently empty run.
+        // is the user-fixable error rather than a silently empty run. Since the publication gate (spec 5.6,
+        // D19) an agent-written result.json is checked like a candidate, so the error is the gate's and
+        // result.json does not survive it.
         var tracking = new SubtaskPaths(CreateTrackingRepository(withTemplateMarker: true), _paths.TaskName);
         WriteDecompositionPrompt();
 
@@ -3108,12 +3343,222 @@ public sealed partial class WorkflowOrchestratorTests : IDisposable
 
         var error = await Assert.ThrowsAsync<SubtaskConfigurationException>(() => run);
 
-        Assert.Contains(tracking.ResultAbsolute, error.ValidationMessage, StringComparison.Ordinal);
+        Assert.Contains("unvollstaendig", error.ValidationMessage, StringComparison.Ordinal);
         Assert.Contains("subtasks", error.ValidationMessage, StringComparison.Ordinal);
+        Assert.False(File.Exists(tracking.ResultAbsolute));
 
         Assert.Single(terminal.StartedSessions);
         Assert.DoesNotContain(
             _state.Recorded, r => r.Phase == WorkflowPhase.Implementation && r.Status == PhaseStatus.Completed);
+    }
+
+    // --- Phase 4, chained decomposition sessions and the publication gate (WF_SUBTASK_FIX task 7) ---
+
+    /// <summary>Starts a fresh decomposition run; the caller drives its sessions.</summary>
+    private (Task Run, FakeTerminalController Terminal, ManualPhaseSignal Signal) StartDecompositionRun(
+        SubtaskPaths tracking,
+        CancellationToken cancellationToken)
+    {
+        WriteDecompositionPrompt();
+        var terminal = new FakeTerminalController();
+        terminal.ReadyGate.SetResult();
+        var signal = new ManualPhaseSignal();
+        var run = CreateOrchestrator().RunAsync(
+            CreateSubtaskRequest(terminal, signal, tracking.WorkflowDirectory), cancellationToken);
+        return (run, terminal, signal);
+    }
+
+    [Fact]
+    public async Task PhaseFour_ContinueMarker_StartsAnotherDecompositionSession()
+    {
+        // Arrange
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var tracking = new SubtaskPaths(CreateTrackingRepository(withTemplateMarker: true), _paths.TaskName);
+        var (run, terminal, _) = StartDecompositionRun(tracking, cts.Token);
+
+        // Act
+        await WaitForPasteAsync(terminal, 0, cts.Token);
+        var checkpoint = Path.Combine(tracking.DecompositionDirectory, "checkpoint.md");
+        Directory.CreateDirectory(tracking.DecompositionDirectory);
+        await File.WriteAllTextAsync(checkpoint, "Phase: zerlegen", cts.Token);
+        WriteContinueMarker(tracking);
+        await WaitForPasteAsync(terminal, 1, cts.Token);
+        var markerExists = File.Exists(tracking.DecompositionContinueFile);
+        var journalExists = File.Exists(tracking.DecompositionJournalFile);
+        var checkpointExists = File.Exists(checkpoint);
+        var sessions = terminal.StartedSessions.Count;
+        PublishDecomposition(tracking, _paths, "ST-001-alpha");
+        await run;
+
+        // Assert
+        Assert.False(markerExists);
+        Assert.True(journalExists);
+        Assert.True(checkpointExists);
+        Assert.Equal(2, sessions);
+        Assert.Equal(2, terminal.Pasted.Count(text => text.Contains("ZERLEGUNG", StringComparison.Ordinal)));
+    }
+
+    [Fact]
+    public async Task PhaseFour_ContinueMarkerInEverySession_SurfacesTheGermanErrorAfterTheLimit()
+    {
+        // Arrange
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(90));
+        var tracking = new SubtaskPaths(CreateTrackingRepository(withTemplateMarker: true), _paths.TaskName);
+        var (run, terminal, _) = StartDecompositionRun(tracking, cts.Token);
+
+        // Act
+        for (var session = 1; session <= WorkflowOrchestrator.MaxChainedSessionsPerRun; session++)
+        {
+            await WaitForPasteAsync(terminal, session - 1, cts.Token);
+            WriteContinueMarker(tracking);
+        }
+
+        var error = await Assert.ThrowsAsync<SubtaskConfigurationException>(() => run);
+
+        // Assert
+        Assert.Contains("16 Sessions", error.ValidationMessage, StringComparison.Ordinal);
+        Assert.Contains("teile den Task auf", error.ValidationMessage, StringComparison.Ordinal);
+        Assert.Equal(16, terminal.StartedSessions.Count);
+        Assert.Contains(
+            _state.Recorded, r => r.Phase == WorkflowPhase.Implementation && r.Status == PhaseStatus.Active);
+        Assert.DoesNotContain(
+            _state.Recorded, r => r.Phase == WorkflowPhase.Implementation && r.Status == PhaseStatus.Completed);
+    }
+
+    [Fact]
+    public async Task PhaseFour_ContinueMarkerWithoutProgress_StopsTheChain()
+    {
+        // Arrange
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var tracking = new SubtaskPaths(CreateTrackingRepository(withTemplateMarker: true), _paths.TaskName);
+        var (run, terminal, _) = StartDecompositionRun(tracking, cts.Token);
+
+        // Act
+        await WaitForPasteAsync(terminal, 0, cts.Token);
+        WriteContinueMarker(tracking);
+        await WaitForPasteAsync(terminal, 1, cts.Token);
+        WriteContinueMarkerWithoutProgress(tracking);
+        var error = await Assert.ThrowsAsync<SubtaskConfigurationException>(() => run);
+
+        // Assert
+        Assert.Contains("ohne Fortschritt", error.ValidationMessage, StringComparison.Ordinal);
+        Assert.Equal(2, terminal.StartedSessions.Count);
+    }
+
+    [Fact]
+    public async Task PhaseFour_LeftoverContinueMarker_DoesNotEndTheFirstSession()
+    {
+        // Arrange
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var tracking = new SubtaskPaths(CreateTrackingRepository(withTemplateMarker: true), _paths.TaskName);
+        Directory.CreateDirectory(tracking.TaskDirectory);
+        WriteContinueMarkerWithoutProgress(tracking);
+        var (run, terminal, _) = StartDecompositionRun(tracking, cts.Token);
+
+        // Act
+        await WaitForPasteAsync(terminal, 0, cts.Token);
+        var markerExists = File.Exists(tracking.DecompositionContinueFile);
+        await Task.Delay(200, cts.Token);
+        var completedEarly = run.IsCompleted;
+        PublishDecomposition(tracking, _paths, "ST-001-alpha");
+        await run;
+
+        // Assert
+        Assert.False(markerExists);
+        Assert.False(completedEarly);
+        Assert.Single(terminal.StartedSessions);
+    }
+
+    [Fact]
+    public async Task PhaseFour_ChainedSessionPublishesAnUnusableIndex_RaisesTheGateError()
+    {
+        // Arrange
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var tracking = new SubtaskPaths(CreateTrackingRepository(withTemplateMarker: true), _paths.TaskName);
+        var (run, terminal, _) = StartDecompositionRun(tracking, cts.Token);
+
+        // Act
+        await WaitForPasteAsync(terminal, 0, cts.Token);
+        WriteContinueMarker(tracking);
+        await WaitForPasteAsync(terminal, 1, cts.Token);
+        await File.WriteAllTextAsync(tracking.ResultAbsolute, "kein JSON, aber nicht leer", cts.Token);
+        var error = await Assert.ThrowsAsync<SubtaskConfigurationException>(() => run);
+
+        // Assert
+        Assert.Contains("unvollstaendig", error.ValidationMessage, StringComparison.Ordinal);
+        Assert.False(File.Exists(tracking.ResultAbsolute));
+        Assert.True(File.Exists(Path.Combine(tracking.DecompositionDirectory, "result.rejected.json")));
+        Assert.True(File.Exists(Path.Combine(tracking.DecompositionDirectory, "coverage-check.md")));
+        Assert.Equal(2, terminal.StartedSessions.Count);
+    }
+
+    [Fact]
+    public async Task PhaseFour_GateRejectsACandidateWithAGap_LeavesNoIndex()
+    {
+        // Arrange
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var tracking = new SubtaskPaths(CreateTrackingRepository(withTemplateMarker: true), _paths.TaskName);
+        var (run, terminal, _) = StartDecompositionRun(tracking, cts.Token);
+
+        // Act - the manifest omits the last title and its plan line.
+        await WaitForPasteAsync(terminal, 0, cts.Token);
+        PublishDecompositionWithManifest(tracking, _paths, 1, ["ST-001-alpha", "ST-002-beta"]);
+        var error = await Assert.ThrowsAsync<SubtaskConfigurationException>(() => run);
+
+        // Assert
+        Assert.Contains("unvollstaendig", error.ValidationMessage, StringComparison.Ordinal);
+        Assert.False(File.Exists(tracking.ResultAbsolute));
+        Assert.Contains(
+            _state.Recorded, r => r.Phase == WorkflowPhase.Implementation && r.Status == PhaseStatus.Active);
+        Assert.DoesNotContain(
+            _state.Recorded, r => r.Phase == WorkflowPhase.Implementation && r.Status == PhaseStatus.Completed);
+    }
+
+    [Fact]
+    public async Task PhaseFour_GatePassesTheCandidate_PublishesItAsTheIndex()
+    {
+        // Arrange
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var tracking = new SubtaskPaths(CreateTrackingRepository(withTemplateMarker: true), _paths.TaskName);
+        var (run, terminal, _) = StartDecompositionRun(tracking, cts.Token);
+
+        // Act
+        await WaitForPasteAsync(terminal, 0, cts.Token);
+        PublishDecomposition(tracking, _paths, "ST-001-alpha", "ST-002-beta");
+        await run;
+
+        // Assert
+        Assert.Equal(
+            Encoding.UTF8.GetBytes(CandidateJson("ST-001-alpha", "ST-002-beta")),
+            await File.ReadAllBytesAsync(tracking.ResultAbsolute, cts.Token));
+        Assert.False(File.Exists(tracking.DecompositionCandidateFile));
+    }
+
+    [Fact]
+    public async Task PhaseFour_ManualCompletionDuringAChainedSession_StartsNoFurtherSession()
+    {
+        // Arrange
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var tracking = new SubtaskPaths(CreateTrackingRepository(withTemplateMarker: true), _paths.TaskName);
+        var (run, terminal, signal) = StartDecompositionRun(tracking, cts.Token);
+
+        // Act
+        await WaitForPasteAsync(terminal, 0, cts.Token);
+        WriteContinueMarker(tracking);
+        await WaitForPasteAsync(terminal, 1, cts.Token);
+
+        // Session 2 asks for a valid continuation (journal grown, marker written) and the user completes the
+        // task at the same moment. Only the manual-completion check stops the chain here: without it, the
+        // marker and the journal progress would start a third session. The marker comes first so that it
+        // exists whichever of the two ends the session.
+        WriteContinueMarker(tracking);
+        signal.Signal();
+        var error = await Assert.ThrowsAsync<SubtaskConfigurationException>(() => run);
+
+        // Assert - no candidate, so the caller raises its index error; no third session.
+        Assert.Contains("konnte nicht gelesen werden", error.ValidationMessage, StringComparison.Ordinal);
+        Assert.Contains(tracking.ResultAbsolute, error.ValidationMessage, StringComparison.Ordinal);
+        Assert.Equal(2, terminal.StartedSessions.Count);
     }
 
     // --- Phase 4, ordered subtask execution (task 4.3) ------------------------------------
@@ -5482,7 +5927,7 @@ public sealed partial class WorkflowOrchestratorTests : IDisposable
         Assert.Contains("ZERLEGUNG", terminal.Pasted[0], StringComparison.Ordinal);
         var whileDecomposing = SubtaskReports();
 
-        WriteIndex(tracking, "ST-001-alpha");
+        PublishDecomposition(tracking, _paths, "ST-001-alpha");
         await WaitForPasteAsync(terminal, 1, cts.Token);
         PublishSubtaskResult(tracking, "ST-001-alpha", "complete");
         await run;
@@ -6144,7 +6589,7 @@ public sealed partial class WorkflowOrchestratorTests : IDisposable
 
         // Act - Pause while decomposition runs; it then publishes the index.
         pause.Pause();
-        WriteIndex(tracking, "ST-001-alpha");
+        PublishDecomposition(tracking, _paths, "ST-001-alpha");
         await Task.Delay(500, cts.Token);
 
         // Assert - held before the first subtask.
@@ -6240,7 +6685,7 @@ public sealed partial class WorkflowOrchestratorTests : IDisposable
             CreateSubtaskRequest(terminal, new ManualPhaseSignal(), tracking.WorkflowDirectory), cts.Token);
         await WaitForPasteAsync(terminal, 0, cts.Token);
         var decompositionLauncher = terminal.Sent[1];
-        WriteIndex(tracking, "ST-001-alpha");
+        PublishDecomposition(tracking, _paths, "ST-001-alpha");
         await WaitForPasteAsync(terminal, 1, cts.Token);
         var subtaskLauncher = terminal.Sent.Last(text => text.Contains("WF-RUN-", StringComparison.Ordinal));
         PublishSubtaskResult(tracking, "ST-001-alpha", "complete");
@@ -6426,9 +6871,15 @@ public sealed partial class WorkflowOrchestratorTests : IDisposable
     private const string DecisionsPromptFile = "create_decisions.md";
 
     // Every token of the pre-flight's set that create_decisions.md uses, so a dropped one throws.
-    private void WriteDecisionsPrompt() => File.WriteAllText(
-        Path.Combine(_promptDir, DecisionsPromptFile),
-        "ENTSCHEIDUNGEN {task_path} | {subtask_path} | {spec_path} | {plan_path}");
+    private void WriteDecisionsPrompt()
+    {
+        File.WriteAllText(
+            Path.Combine(_promptDir, DecisionsPromptFile),
+            "ENTSCHEIDUNGEN {task_path} | {subtask_path} | {spec_path} | {plan_path}");
+        File.WriteAllText(
+            Path.Combine(_promptDir, "create_decisions_area.md"),
+            "ENTSCHEIDUNGSREGELN {task_path} | {decomposition_path} | {spec_path} | {plan_path}");
+    }
 
     private static string DecisionsFile(SubtaskPaths tracking) => Path.Combine(tracking.TaskDirectory, "decisions.md");
 
@@ -6461,6 +6912,106 @@ public sealed partial class WorkflowOrchestratorTests : IDisposable
         };
 
         return (CreateUnattendedOrchestrator(stall, clock).RunAsync(request, cancellationToken), terminal, pause, status);
+    }
+
+    [Fact]
+    public async Task Preflight_WritesTheRenderedWorkerRulesBeforeThePaste()
+    {
+        // Arrange
+        var tracking = ArrangeDecomposedSubtaskRun("ST-001-alpha");
+        WriteDecisionsPrompt();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        var (run, terminal, _, _) = StartPreflightRun(tracking, cts.Token);
+
+        // Act
+        await WaitForPasteAsync(terminal, 0, cts.Token);
+        var rules = await File.ReadAllTextAsync(tracking.DecisionsRulesFile, cts.Token);
+        WriteDecisions(tracking, "## D-001\n- policy: apply\n");
+        WriteDoneMarker(tracking);
+        await WaitForPasteAsync(terminal, 1, cts.Token);
+        PublishSubtaskResult(tracking, "ST-001-alpha", "complete");
+        await run;
+
+        // Assert
+        Assert.StartsWith("ENTSCHEIDUNGSREGELN ", rules, StringComparison.Ordinal);
+        Assert.Contains(tracking.TaskDirectory, rules, StringComparison.Ordinal);
+        Assert.Contains(tracking.DecompositionDirectory, rules, StringComparison.Ordinal);
+        Assert.DoesNotMatch(@"\{[a-z_]+\}", rules);
+        Assert.True(File.Exists(tracking.DecisionsRulesFile));
+    }
+
+    [Fact]
+    public async Task Preflight_ContinueMarker_StartsAnotherPreflightSession()
+    {
+        // Arrange
+        var tracking = ArrangeDecomposedSubtaskRun("ST-001-alpha");
+        WriteDecisionsPrompt();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        var (run, terminal, _, _) = StartPreflightRun(tracking, cts.Token);
+
+        // Act
+        await WaitForPasteAsync(terminal, 0, cts.Token);
+        Directory.CreateDirectory(tracking.DecompositionDirectory);
+        await File.AppendAllTextAsync(tracking.DecompositionJournalFile, "- Bereich erledigt\n", cts.Token);
+        await File.WriteAllTextAsync(tracking.DecisionsContinueFile, "weiter", cts.Token);
+        await WaitForPasteAsync(terminal, 1, cts.Token);
+        var markerExists = File.Exists(tracking.DecisionsContinueFile);
+        var secondPaste = terminal.Pasted[1];
+        WriteDecisions(tracking, "## D-001\n- policy: apply\n");
+        WriteDoneMarker(tracking);
+        await WaitForPasteAsync(terminal, 2, cts.Token);
+        var thirdPaste = terminal.Pasted[2];
+        PublishSubtaskResult(tracking, "ST-001-alpha", "complete");
+        await run;
+
+        // Assert
+        Assert.False(markerExists);
+        Assert.Contains("ENTSCHEIDUNGEN", secondPaste, StringComparison.Ordinal);
+        Assert.Contains("AUSFUEHRUNG <ST-001-alpha>", thirdPaste, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Preflight_ContinueMarkerWithoutProgress_StopsWithTheGermanError()
+    {
+        // Arrange
+        var tracking = ArrangeDecomposedSubtaskRun("ST-001-alpha");
+        WriteDecisionsPrompt();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        var (run, terminal, _, _) = StartPreflightRun(tracking, cts.Token);
+
+        // Act
+        await WaitForPasteAsync(terminal, 0, cts.Token);
+        await File.WriteAllTextAsync(tracking.DecisionsContinueFile, "weiter", cts.Token);
+        var error = await Assert.ThrowsAsync<SubtaskConfigurationException>(() => run);
+
+        // Assert
+        Assert.Contains("Vorab-Session", error.ValidationMessage, StringComparison.Ordinal);
+        Assert.Contains("ohne Fortschritt", error.ValidationMessage, StringComparison.Ordinal);
+        Assert.Single(terminal.StartedSessions);
+    }
+
+    [Fact]
+    public async Task Preflight_LeftoverCheckpoint_IsDeletedBeforeTheFirstSession()
+    {
+        // Arrange
+        var tracking = ArrangeDecomposedSubtaskRun("ST-001-alpha");
+        WriteDecisionsPrompt();
+        Directory.CreateDirectory(tracking.DecompositionDirectory);
+        await File.WriteAllTextAsync(tracking.DecisionsCheckpointFile, "alter Stand");
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        var (run, terminal, _, _) = StartPreflightRun(tracking, cts.Token);
+
+        // Act
+        await WaitForPasteAsync(terminal, 0, cts.Token);
+        var checkpointExists = File.Exists(tracking.DecisionsCheckpointFile);
+        WriteDecisions(tracking, "## D-001\n- policy: apply\n");
+        WriteDoneMarker(tracking);
+        await WaitForPasteAsync(terminal, 1, cts.Token);
+        PublishSubtaskResult(tracking, "ST-001-alpha", "complete");
+        await run;
+
+        // Assert
+        Assert.False(checkpointExists);
     }
 
     [Fact]
@@ -6545,7 +7096,7 @@ public sealed partial class WorkflowOrchestratorTests : IDisposable
         // Act - decomposition rewrites decisions.md and publishes the index.
         const string fromDecomposition = "## D-101\n- decision: aus der Zerlegung\n";
         WriteDecisions(tracking, fromDecomposition);
-        WriteIndex(tracking, "ST-001-alpha");
+        PublishDecomposition(tracking, _paths, "ST-001-alpha");
         await WaitForPasteAsync(terminal, 1, cts.Token);
 
         // Assert - the pre-flight starts with the decomposition's decisions untouched.
@@ -6749,7 +7300,7 @@ public sealed partial class WorkflowOrchestratorTests : IDisposable
         Assert.Contains("ZERLEGUNG", terminal.Pasted[0], StringComparison.Ordinal);
         Assert.True(File.Exists(tracking.DecisionsPendingFile));
         WriteDecisions(tracking, "## D-101\n- decision: aus der Zerlegung\n");
-        WriteIndex(tracking, "ST-001-alpha");
+        PublishDecomposition(tracking, _paths, "ST-001-alpha");
         await WaitForPasteAsync(terminal, 1, firstCts.Token);
         Assert.Contains("ENTSCHEIDUNGEN", terminal.Pasted[1], StringComparison.Ordinal);
 

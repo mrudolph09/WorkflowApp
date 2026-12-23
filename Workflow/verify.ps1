@@ -77,13 +77,13 @@ Assert-True ($LASTEXITCODE -eq 0) 'dotnet test exits 0'
 # Requirement 6.3/6.4: every shipped prompt is validated against ITS OWN token set, mirroring
 # PromptTemplateCatalog.AllowedTokens. A single flat list would accept {subtask} inside a phase
 # prompt and, before this catalog existed, rejected {tasktitel} in the two code-unreferenced
-# prompts. Keep the four sets and the sixteen entries below in step with
+# prompts. Keep the four sets and the eighteen entries below in step with
 # Workflow\Services\PromptTemplateCatalog.cs and Workflow\Services\PromptTemplateService.cs; V4
 # now checks that agreement mechanically instead of trusting it.
 # Defined here rather than in V4 because V3 derives its prompt manifest from the same catalog.
 $promptDir = Join-Path $repo 'Workflow\Prompt'
 $baseTokens = @('taskbezeichnung', 'taskbeschreibung', 'AppDirectory', 'spec_path', 'plan_path', 'review_path', 'review_resolution_path', 'simplified_path', 'done_path')
-$creationTokens = $baseTokens + @('workflow_path', 'tasktitel', 'task_path', 'subtask_path')
+$creationTokens = $baseTokens + @('workflow_path', 'tasktitel', 'task_path', 'subtask_path', 'decomposition_path')
 $runTokens = $creationTokens + @('subtask_title', 'subtask')
 $challengeTokens = $baseTokens + @('reconstruction_path', 'attack_path', 'refutation_path', 'resolution_path')
 
@@ -94,10 +94,12 @@ $promptCatalog = [ordered] @{
     'resolve_review_prompt.md' = $baseTokens
     'implementation_prompt.md' = $baseTokens
     'create_subtasks.md'       = $creationTokens
+    'create_subtasks_area.md'  = $creationTokens
     'counter_prompt.md'        = $creationTokens
     'evidence_gate.md'         = $creationTokens
     'run_subtask.md'           = $runTokens
     'create_decisions.md'      = $creationTokens
+    'create_decisions_area.md' = $creationTokens
     'no_human.md'              = @()
     'challenge_1_reconstruction.md' = $challengeTokens
     'challenge_2_attack.md'         = $challengeTokens
@@ -213,10 +215,13 @@ function Read-PromptText {
 }
 
 $creationPrompt = Read-PromptText 'create_subtasks.md'
+$areaPrompt = Read-PromptText 'create_subtasks_area.md'
 $runPrompt = Read-PromptText 'run_subtask.md'
+# create_subtasks.md is the coordinator; the rules its subagents follow live in the area file.
 $subtaskPrompts = [ordered] @{
-    'create_subtasks.md' = $creationPrompt
-    'run_subtask.md'     = $runPrompt
+    'create_subtasks.md'      = $creationPrompt
+    'create_subtasks_area.md' = $areaPrompt
+    'run_subtask.md'          = $runPrompt
 }
 
 foreach ($name in $subtaskPrompts.Keys) {
@@ -230,24 +235,38 @@ foreach ($name in $subtaskPrompts.Keys) {
     # 6.4: the completion flag is task-local and singular. A plural name misses the file the
     # application reads; a flag under the shared tracking root reports the NEXT task complete at once.
     Assert-True (-not ($text -match 'results\.json')) "no plural flag name in $name"
-    Assert-True (-not ($text -match '\{workflow_path\}[\\/]result\.json')) "no root-level flag in $name"
+    Assert-True (-not ($text -match '\{workflow_path\}[\\/]result\.(?:candidate\.)?json')) `
+        "no root-level flag or candidate in $name"
+}
+
+# The flag each of these files teaches an agent to write. The decomposition only writes a candidate,
+# which the application checks and then renames to result.json (spec D19).
+$publishedFlags = [ordered] @{
+    'create_subtasks_area.md' = 'result.candidate.json'
+    'run_subtask.md'          = 'result.json'
+}
+
+foreach ($name in $publishedFlags.Keys) {
+    $text = $subtaskPrompts[$name]
+    $flag = $publishedFlags[$name]
+    $flagPattern = [regex]::Escape($flag)
 
     # 6.2: both files are published atomically through a temporary file, or the application reads a
     # half-written one.
     Assert-True ($text -match 'status\.json\.tmp') "$name requires atomic status.json publication"
-    Assert-True ($text -match 'result\.json\.tmp') "$name requires atomic result.json publication"
+    Assert-True ($text -match "$flagPattern\.tmp") "$name requires atomic $flag publication"
 
     # 6.2: and the status payload is published BEFORE the flag, because the application reacts to
     # the flag alone. Anchored on the RULE, not on order of first mention: first mention cannot
-    # fail for create_subtasks.md, whose file listing names status.json long before the rule, so an
+    # fail for a prompt whose file listing names status.json long before the rule, so an
     # inverted rule would pass such a check. The two prompts are written in different languages, so
     # the ordering keyword is accepted in either one, but the shape is the same in both and the
     # match may not cross a blank line: the rule has to say it inside a single paragraph.
     $span = '(?:[^\r\n]|\r?\n(?!\s*\r?\n))*?'
     $orderRule = '(?i)\b(?:zuerst|first)\b' + $span + 'status\.json(?!\.tmp)' +
-        $span + '\b(?:danach|then)\b' + $span + 'result\.json(?!\.tmp)'
+        $span + '\b(?:danach|then)\b' + $span + $flagPattern + '(?!\.tmp)'
     Assert-True ($text -match $orderRule) `
-        "$name states in one paragraph that status.json is published before result.json"
+        "$name states in one paragraph that status.json is published before $flag"
 
     # The non-empty rule (6.5): a 0-byte flag is read as no flag at all.
     Assert-True ($text -match '(?i)0\s*byte') "$name states the 0-byte flag rule"
@@ -257,19 +276,22 @@ foreach ($name in $subtaskPrompts.Keys) {
         "$name sends task-wide findings to {task_path}/findings.md"
 }
 
-# 6.7: the creation prompt publishes the ordered index as the task-local flag, and shows `pending`
-# as the initial status rather than the `complete` example the source prompt carried.
+# 6.7: the Indexer publishes the ordered index as the task-local candidate, and the rules show
+# `pending` as the initial status rather than the `complete` example the source prompt carried.
+Assert-True ($areaPrompt -match '\{task_path\}[\\/]result\.candidate\.json') `
+    'create_subtasks_area.md names {task_path}/result.candidate.json as the Indexer''s output'
+# The coordinator forbids writing the flag itself, so it still has to name it.
 Assert-True ($creationPrompt -match '\{task_path\}[\\/]result\.json') `
-    'create_subtasks.md publishes {task_path}/result.json'
-Assert-True ($creationPrompt -match '"subtasks"') `
-    'create_subtasks.md names the mandatory ordered "subtasks" field'
-Assert-True ($creationPrompt -match '"status"\s*:\s*"pending"') `
-    'create_subtasks.md shows the initial status pending'
+    'create_subtasks.md names {task_path}/result.json'
+Assert-True ($areaPrompt -match '"subtasks"') `
+    'create_subtasks_area.md names the mandatory ordered "subtasks" field'
+Assert-True ($areaPrompt -match '"status"\s*:\s*"pending"') `
+    'create_subtasks_area.md shows the initial status pending'
 
 # 6.6: the only composition left to an agent is appending a subtask name to {subtask_path}. Angle
 # brackets mark the name the agent chooses, braces the values the application replaces.
-Assert-True ($creationPrompt -match '\{subtask_path\}[\\/]<subtask_title>') `
-    'create_subtasks.md composes only {subtask_path}/<subtask_title>'
+Assert-True ($areaPrompt -match '\{subtask_path\}[\\/]<subtask_title>') `
+    'create_subtasks_area.md composes only {subtask_path}/<subtask_title>'
 Assert-True ($runPrompt -match '\{subtask_path\}[\\/]\{subtask_title\}') `
     'run_subtask.md composes only {subtask_path}/{subtask_title}'
 

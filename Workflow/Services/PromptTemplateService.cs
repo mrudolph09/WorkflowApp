@@ -46,7 +46,7 @@ public static class PromptVariables
 
     /// <summary>
     /// Token names the decomposition prompt may use: <see cref="KnownNames"/> plus the tracking
-    /// root, the task folder, the subtasks folder and the task-title alias.
+    /// root, the task folder, the subtasks folder, the decomposition working folder and the task-title alias.
     /// </summary>
     public static IReadOnlyCollection<string> SubtaskCreationNames { get; } =
         new HashSet<string>(KnownNames, StringComparer.Ordinal)
@@ -55,6 +55,7 @@ public static class PromptVariables
             "tasktitel",
             "task_path",
             "subtask_path",
+            "decomposition_path",
         };
 
     /// <summary>
@@ -146,6 +147,7 @@ public static class PromptVariables
         variables["tasktitel"] = variables["taskbezeichnung"];
         variables["task_path"] = trackingPaths.TaskDirectory;
         variables["subtask_path"] = trackingPaths.SubtaskPathToken;
+        variables["decomposition_path"] = trackingPaths.DecompositionDirectory;
 
         return variables;
     }

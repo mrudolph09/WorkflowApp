@@ -60,8 +60,34 @@ public class SubtaskPathsTests
                 paths.SubtaskMarkdown("ST-001"),
                 paths.SubtaskStatusFile("ST-001"),
                 paths.SubtaskResultFile("ST-001"),
+                paths.DecompositionDirectory,
+                paths.DecompositionRulesFile,
+                paths.DecompositionJournalFile,
+                paths.DecisionsCheckpointFile,
+                paths.DecisionsRulesFile,
+                paths.DecompositionContinueFile,
+                paths.DecisionsContinueFile,
+                paths.DecompositionCandidateFile,
             },
             path => Assert.True(Path.IsPathFullyQualified(path), $"not absolute: {path}"));
+    }
+
+    [Fact]
+    public void Constructor_ComposesTheDecompositionLocationsInsideTheTaskFolder()
+    {
+        // Arrange
+        var paths = new SubtaskPaths(@"D:\tracking\workflows\repo", "alpha-task");
+
+        // Act / Assert
+        Assert.Equal(@"D:\tracking\workflows\repo\alpha-task\decomposition", paths.DecompositionDirectory);
+        Assert.Equal(@"D:\tracking\workflows\repo\alpha-task\decomposition\create_subtasks_area.md", paths.DecompositionRulesFile);
+        Assert.Equal(@"D:\tracking\workflows\repo\alpha-task\decomposition\journal.md", paths.DecompositionJournalFile);
+        Assert.Equal(@"D:\tracking\workflows\repo\alpha-task\decomposition\checkpoint-decisions.md", paths.DecisionsCheckpointFile);
+        Assert.Equal(@"D:\tracking\workflows\repo\alpha-task\decomposition\create_decisions_area.md", paths.DecisionsRulesFile);
+        // Beside result.json, not inside decomposition\: the watcher does not observe subfolders.
+        Assert.Equal(@"D:\tracking\workflows\repo\alpha-task\decomposition.continue", paths.DecompositionContinueFile);
+        Assert.Equal(@"D:\tracking\workflows\repo\alpha-task\decisions.continue", paths.DecisionsContinueFile);
+        Assert.Equal(@"D:\tracking\workflows\repo\alpha-task\result.candidate.json", paths.DecompositionCandidateFile);
     }
 
     [Fact]

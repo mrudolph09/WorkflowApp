@@ -51,12 +51,14 @@ public static class PromptTemplateCatalog
         }
 
         catalog["create_subtasks.md"] = PromptVariables.SubtaskCreationNames;
+        catalog["create_subtasks_area.md"] = PromptVariables.SubtaskCreationNames;
         catalog["counter_prompt.md"] = PromptVariables.SubtaskCreationNames;
         catalog["evidence_gate.md"] = PromptVariables.SubtaskCreationNames;
         catalog["run_subtask.md"] = PromptVariables.SubtaskRunNames;
 
         // The decision pre-flight renders with the decomposition dictionary, so it gets that set.
         catalog["create_decisions.md"] = PromptVariables.SubtaskCreationNames;
+        catalog["create_decisions_area.md"] = PromptVariables.SubtaskCreationNames;
 
         // Appended to the unattended sessions' system prompt by the CLI itself, never rendered: a
         // token in it would reach the agent unreplaced, so the set is empty rather than absent.

@@ -59,6 +59,9 @@ public sealed class WorkflowOrchestrator : IWorkflowOrchestrator
     /// </remarks>
     private const string DecompositionPromptFile = "create_subtasks.md";
 
+    /// <summary>Rules template rendered into the decomposition working folder.</summary>
+    private const string DecompositionRulesPromptFile = "create_subtasks_area.md";
+
     /// <summary>Command typed into the shell to start the CLI for a decomposition session.</summary>
     /// <remarks>
     /// The design fixes <c>yo</c> for the decomposition and subtask sessions. It coincides with
@@ -95,6 +98,9 @@ public sealed class WorkflowOrchestrator : IWorkflowOrchestrator
     /// <summary>Prompt file of the decision pre-flight, which completes the task's <c>decisions.md</c>.</summary>
     /// <remarks>Keyed by the same literal in <see cref="PromptTemplateCatalog"/>.</remarks>
     private const string DecisionsPromptFile = "create_decisions.md";
+
+    /// <summary>Template of the pre-flight's worker rules, rendered into the decomposition working folder.</summary>
+    private const string DecisionsRulesPromptFile = "create_decisions_area.md";
 
     /// <summary>Command typed into the shell to start the CLI for the decision pre-flight.</summary>
     /// <remarks>Its own constant for the reason <see cref="SubtaskRunLauncher"/> gives.</remarks>
@@ -162,6 +168,13 @@ public sealed class WorkflowOrchestrator : IWorkflowOrchestrator
     /// entry to a repair session instead.
     /// </summary>
     private const int MaxCountedDesktopJobAttemptsPerRun = 2;
+
+    /// <summary>
+    /// How many coordinator sessions one run chains on a continuation marker, for the decomposition and the
+    /// decision pre-flight alike (spec D6, D17). A phase that still asks for a continuation after the last one
+    /// stops the run with a German error instead of starting another session.
+    /// </summary>
+    public const int MaxChainedSessionsPerRun = 16;
 
     /// <summary>
     /// How many verification or repair sessions - sessions for a deferred entry whose job delivered,
@@ -524,7 +537,8 @@ public sealed class WorkflowOrchestrator : IWorkflowOrchestrator
     /// <summary>
     /// Implementation with subtask mode enabled, up to and including decomposition: re-validate the
     /// captured configuration, persist it, report the decomposing stage, reuse a readable ordered
-    /// index or run exactly one decomposition session, and end with an index that can be executed.
+    /// index or run chained decomposition sessions and publish the gate-checked candidate as the index,
+    /// and end with an index that can be executed.
     /// </summary>
     /// <param name="request">The run parameters; <see cref="WorkflowRunRequest.Subtasks"/> is enabled.</param>
     /// <param name="cancellationToken">Cancels the decomposition session.</param>
@@ -576,6 +590,9 @@ public sealed class WorkflowOrchestrator : IWorkflowOrchestrator
             Directory.CreateDirectory(tracking.TaskDirectory);
             DeleteStaleFlag(tracking.ResultAbsolute);
 
+            var variables = PromptVariables.ForSubtaskCreation(request.Paths, request.TaskDescription, tracking);
+            PrepareDecompositionDirectory(tracking, variables);
+
             // A new index needs fresh decisions. Recorded before the decomposition session so that a
             // crash or cancel between decomposition and pre-flight still repeats the pre-flight.
             if (_runDecisionPreflight)
@@ -583,7 +600,7 @@ public sealed class WorkflowOrchestrator : IWorkflowOrchestrator
                 MarkPreflightPending(tracking);
             }
 
-            await RunDecompositionSessionAsync(request, tracking, cancellationToken);
+            await RunDecompositionSessionAsync(request, tracking, variables, cancellationToken);
             decomposed = true;
         }
 
@@ -1543,8 +1560,8 @@ public sealed class WorkflowOrchestrator : IWorkflowOrchestrator
     }
 
     /// <summary>
-    /// The decision pre-flight: makes sure the task's <c>decisions.md</c> is completed by one unattended
-    /// session before any subtask session runs. Nothing waits for an approval.
+    /// The decision pre-flight: makes sure the task's <c>decisions.md</c> is completed by a chain of unattended
+    /// sessions before any subtask session runs. Nothing waits for an approval.
     /// </summary>
     /// <param name="request">The run parameters.</param>
     /// <param name="tracking">The task's tracking paths.</param>
@@ -1552,14 +1569,16 @@ public sealed class WorkflowOrchestrator : IWorkflowOrchestrator
     /// <param name="cancellationToken">Cancels the session.</param>
     /// <returns>True when a pre-flight session ran.</returns>
     /// <exception cref="SubtaskConfigurationException">
-    /// A marker could not be written or deleted, the session left no <c>decisions.md</c>, or it ended
-    /// without writing <c>decisions.done</c> (stall kill, cancelled session).
+    /// A marker could not be written or deleted, the sessions left no <c>decisions.md</c>, or the chain ended
+    /// without writing <c>decisions.done</c> (stall kill, cancelled session, session limit).
     /// </exception>
     /// <remarks>
-    /// The session runs after a decomposition, when <c>decisions.md</c> is missing, and while the
+    /// The pre-flight runs after a decomposition, when <c>decisions.md</c> is missing, and while the
     /// application-owned <c>decisions.pending</c> marker exists - that marker is what makes Continue repeat an
-    /// interrupted pre-flight, because <c>decisions.md</c> is completed, never deleted. The session ends on the
-    /// non-empty <c>decisions.done</c> marker, which is the only completion evidence. A legacy task (index and
+    /// interrupted pre-flight, because <c>decisions.md</c> is completed, never deleted. It is a chain of sessions:
+    /// the continuation marker <c>decisions.continue</c> starts the next one, at most
+    /// <see cref="MaxChainedSessionsPerRun"/> per run. The chain finishes successfully only with a non-empty
+    /// <c>decisions.done</c> marker, which is the only completion evidence. A legacy task (index and
     /// <c>decisions.md</c>, no pending marker) never gets an extra session.
     /// </remarks>
     private async Task<bool> EnsureDecisionsAsync(
@@ -1628,6 +1647,39 @@ public sealed class WorkflowOrchestrator : IWorkflowOrchestrator
         return file.Exists && file.Length > 0;
     }
 
+    /// <summary>
+    /// Resets the decomposition working folder for a fresh decomposition and writes the rendered
+    /// rules file into it. A stale index candidate is deleted with it.
+    /// </summary>
+    /// <param name="tracking">The task's tracking paths.</param>
+    /// <param name="variables">Substitution dictionary for the rules template.</param>
+    /// <exception cref="SubtaskConfigurationException">The folder or the candidate is locked or read-only.</exception>
+    private void PrepareDecompositionDirectory(SubtaskPaths tracking, IReadOnlyDictionary<string, string> variables)
+    {
+        var message = $"Der Arbeitsordner '{tracking.DecompositionDirectory}' konnte nicht vorbereitet werden "
+            + "(schreibgeschuetzt oder geoeffnet). Bitte freigeben und den Workflow fortsetzen.";
+
+        if (!DeleteStaleFlag(tracking.DecompositionCandidateFile))
+        {
+            throw new SubtaskConfigurationException(message);
+        }
+
+        try
+        {
+            if (Directory.Exists(tracking.DecompositionDirectory))
+            {
+                Directory.Delete(tracking.DecompositionDirectory, recursive: true);
+            }
+
+            Directory.CreateDirectory(tracking.DecompositionDirectory);
+            WriteAtomically(tracking.DecompositionRulesFile, _prompts.Render(DecompositionRulesPromptFile, variables));
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            throw new SubtaskConfigurationException(message, exception);
+        }
+    }
+
     /// <summary>Reports whether an earlier pre-flight is still outstanding.</summary>
     /// <param name="tracking">The task's tracking paths.</param>
     private static bool PreflightPending(SubtaskPaths tracking) => File.Exists(tracking.DecisionsPendingFile);
@@ -1650,37 +1702,69 @@ public sealed class WorkflowOrchestrator : IWorkflowOrchestrator
         }
     }
 
-    /// <summary>Runs the one pre-flight session that completes the task's <c>decisions.md</c>.</summary>
+    /// <summary>Runs the pre-flight session chain that completes the task's <c>decisions.md</c>.</summary>
     /// <param name="request">The run parameters.</param>
     /// <param name="tracking">The task's tracking paths, supplying the absolute prompt tokens.</param>
-    /// <param name="cancellationToken">Cancels the session.</param>
+    /// <param name="cancellationToken">Cancels the current session.</param>
+    /// <exception cref="SubtaskConfigurationException">
+    /// The worker rules cannot be prepared, or the chain stopped (no journal progress, limit reached, marker locked).
+    /// </exception>
     /// <remarks>
     /// Shaped like <see cref="RunDecompositionSessionAsync"/>: the product working directory, the
-    /// decomposition token set, and a watcher on the tracking task folder whose evidence is the non-empty
-    /// <c>decisions.done</c> marker. A stalled session is simply killed; the missing marker is then
-    /// the caller's error.
+    /// decomposition token set, and a watcher on the tracking task folder. A session ends on the
+    /// <c>decisions.done</c> marker or on <c>decisions.continue</c>, which starts the next session. A stalled
+    /// session is simply killed; the missing marker is then the caller's error.
     /// </remarks>
     private async Task RunDecisionsSessionAsync(
         WorkflowRunRequest request,
         SubtaskPaths tracking,
         CancellationToken cancellationToken)
     {
-        // Discarded for the reason RunDecompositionSessionAsync gives.
-        _ = await RunSessionAsync(
-            request.Terminal,
-            request.ManualSignal,
-            request.Paths.WorkingDirectory,
-            UnattendedLauncher(DecisionsLauncher),
+        var variables = PromptVariables.ForSubtaskCreation(request.Paths, request.TaskDescription, tracking);
+        PrepareDecisionsRules(tracking, variables);
+
+        await RunChainedSessionsAsync(
+            request,
+            tracking,
+            DecisionsLauncher,
             DecisionsPromptFile,
-            PromptVariables.ForSubtaskCreation(request.Paths, request.TaskDescription, tracking),
+            variables,
             DecisionsSubmissionMode,
-            CompletionRule.FilesExist,
-            tracking.TaskDirectory,
             [tracking.DecisionsDoneFile],
-            request.LauncherStatus,
-            _stall,
-            afterStallKill: null,
+            tracking.DecisionsContinueFile,
+            "Vorab-Session",
             cancellationToken);
+    }
+
+    /// <summary>
+    /// Writes the pre-flight's rendered worker rules into the decomposition working folder and deletes a
+    /// checkpoint left by an earlier run. The folder itself is kept.
+    /// </summary>
+    /// <param name="tracking">The task's tracking paths.</param>
+    /// <param name="variables">Substitution dictionary for the rules template.</param>
+    /// <exception cref="SubtaskConfigurationException">The checkpoint or the rules file is locked or read-only.</exception>
+    private void PrepareDecisionsRules(SubtaskPaths tracking, IReadOnlyDictionary<string, string> variables)
+    {
+        var rulesMessage = $"Die Datei '{tracking.DecisionsRulesFile}' konnte nicht geschrieben werden "
+            + "(schreibgeschuetzt oder geoeffnet). Bitte freigeben und den Workflow fortsetzen.";
+
+        try
+        {
+            Directory.CreateDirectory(tracking.DecompositionDirectory);
+
+            if (!DeleteStaleFlag(tracking.DecisionsCheckpointFile))
+            {
+                throw new SubtaskConfigurationException(
+                    $"Die Datei '{tracking.DecisionsCheckpointFile}' konnte nicht geloescht werden "
+                    + "(schreibgeschuetzt oder geoeffnet). Bitte freigeben und den Workflow fortsetzen.");
+            }
+
+            WriteAtomically(tracking.DecisionsRulesFile, _prompts.Render(DecisionsRulesPromptFile, variables));
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            throw new SubtaskConfigurationException(rulesMessage, exception);
+        }
     }
 
     /// <summary>
@@ -1917,44 +2001,244 @@ public sealed class WorkflowOrchestrator : IWorkflowOrchestrator
     private static bool ManualCompletionRequested(ManualPhaseSignal manualSignal) =>
         manualSignal.WaitAsync(CancellationToken.None).IsCompleted;
 
-    /// <summary>Runs the one decomposition session that turns the existing spec and plan into an index.</summary>
+    /// <summary>
+    /// Runs the chained decomposition sessions that turn the existing spec and plan into an index candidate,
+    /// then publishes the candidate as <c>result.json</c> if <see cref="DecompositionGate"/> accepts it.
+    /// </summary>
     /// <param name="request">The run parameters.</param>
     /// <param name="tracking">The task's tracking paths, supplying the absolute prompt tokens.</param>
+    /// <param name="variables">The decomposition token set, built once by the caller.</param>
     /// <param name="cancellationToken">Cancels the session.</param>
+    /// <exception cref="SubtaskConfigurationException">
+    /// The chain stopped (no journal progress, limit reached, marker locked) or the gate rejected the candidate.
+    /// </exception>
     /// <remarks>
-    /// The session runs in the <em>product</em> working directory, like every other session: the
+    /// The sessions run in the <em>product</em> working directory, like every other session: the
     /// prompt's own <c>cd</c> goes there because the sources it reads are working-directory
     /// relative, and the tracking repository is reached only through the absolute tokens
-    /// <see cref="PromptVariables.ForSubtaskCreation"/> substitutes. Its completion evidence is the
-    /// task-level <c>result.json</c>, which is both the ordered index and the decomposition flag,
-    /// so the watcher is aimed at the tracking task folder rather than at
+    /// <see cref="PromptVariables.ForSubtaskCreation"/> substitutes. A session ends on the candidate
+    /// <c>result.candidate.json</c>, on an agent-written <c>result.json</c> (which the gate then checks
+    /// like a candidate), or on the continuation marker <c>decomposition.continue</c>, which starts the next
+    /// session. All three live in the tracking task folder, so the watcher is aimed there rather than at
     /// <see cref="TaskPaths.TaskDirectory"/> - the reason the watch root is a parameter of the
-    /// shared session primitive at all.
+    /// shared session primitive at all. Only the application writes the published <c>result.json</c>.
     /// </remarks>
     private async Task RunDecompositionSessionAsync(
         WorkflowRunRequest request,
         SubtaskPaths tracking,
+        IReadOnlyDictionary<string, string> variables,
         CancellationToken cancellationToken)
     {
-        // The returned manualWon is deliberately discarded: Task.WhenAny's winner is unspecified
-        // when both tasks are already complete, so it can neither prove nor disprove that the
-        // index arrived. The caller re-reads the index from disk instead. Manual completion during
-        // a subtask run is recorded by the manual-override path, not here.
-        _ = await RunSessionAsync(
-            request.Terminal,
-            request.ManualSignal,
-            request.Paths.WorkingDirectory,
-            UnattendedLauncher(DecompositionLauncher),
+        await RunChainedSessionsAsync(
+            request,
+            tracking,
+            DecompositionLauncher,
             DecompositionPromptFile,
-            PromptVariables.ForSubtaskCreation(request.Paths, request.TaskDescription, tracking),
+            variables,
             DecompositionSubmissionMode,
-            CompletionRule.FilesExist,
-            tracking.TaskDirectory,
-            [tracking.ResultAbsolute],
-            request.LauncherStatus,
-            _stall,
-            afterStallKill: null,
+            [tracking.DecompositionCandidateFile, tracking.ResultAbsolute],
+            tracking.DecompositionContinueFile,
+            "Zerlegung",
             cancellationToken);
+
+        PublishDecompositionCandidate(tracking, request.Paths.PlanAbsolute);
+    }
+
+    /// <summary>
+    /// Runs coordinator sessions one after another while each ends with a continuation marker and real
+    /// progress in the decomposition journal, at most <see cref="MaxChainedSessionsPerRun"/> of them.
+    /// </summary>
+    /// <param name="request">The run parameters.</param>
+    /// <param name="tracking">The task's tracking paths; the journal and the watch root come from here.</param>
+    /// <param name="launcher">The launcher, before the unattended flags are added.</param>
+    /// <param name="promptFile">The coordinator prompt file.</param>
+    /// <param name="variables">The token set, rendered into every session's prompt.</param>
+    /// <param name="mode">How the launcher's prompt submission is verified.</param>
+    /// <param name="finishFiles">Files whose existence ends the chain.</param>
+    /// <param name="continueFile">The marker that asks for another session; its content is not read.</param>
+    /// <param name="phaseName">"Zerlegung" or "Vorab-Session"; only used in the messages.</param>
+    /// <param name="cancellationToken">Cancels the current session.</param>
+    /// <exception cref="SubtaskConfigurationException">
+    /// The marker cannot be deleted, a session asked for a continuation without journal progress, or the last
+    /// permitted session still asked for one.
+    /// </exception>
+    private async Task RunChainedSessionsAsync(
+        WorkflowRunRequest request,
+        SubtaskPaths tracking,
+        string launcher,
+        string promptFile,
+        IReadOnlyDictionary<string, string> variables,
+        PromptSubmissionMode mode,
+        IReadOnlyList<string> finishFiles,
+        string continueFile,
+        string phaseName,
+        CancellationToken cancellationToken)
+    {
+        for (var session = 1; session <= MaxChainedSessionsPerRun; session++)
+        {
+            // A leftover marker would end the session at its first poll.
+            if (!DeleteStaleFlag(continueFile))
+            {
+                throw new SubtaskConfigurationException(
+                    $"Die Markierung '{continueFile}' konnte nicht geloescht werden (schreibgeschuetzt oder "
+                    + "geoeffnet). Bitte freigeben und den Workflow fortsetzen.");
+            }
+
+            var journalBefore = JournalLength(tracking);
+
+            // The returned manualWon is deliberately discarded: Task.WhenAny's winner is unspecified when both
+            // tasks are already complete, so it proves nothing. The files and the signal are read below instead.
+            _ = await RunSessionAsync(
+                request.Terminal,
+                request.ManualSignal,
+                request.Paths.WorkingDirectory,
+                UnattendedLauncher(launcher),
+                promptFile,
+                variables,
+                mode,
+                CompletionRule.AnyContentChanged,
+                tracking.TaskDirectory,
+                [.. finishFiles, continueFile],
+                request.LauncherStatus,
+                _stall,
+                afterStallKill: null,
+                cancellationToken);
+
+            if (finishFiles.Any(File.Exists)
+                || ManualCompletionRequested(request.ManualSignal)
+                || !File.Exists(continueFile))
+            {
+                return;
+            }
+
+            if (JournalLength(tracking) <= journalBefore)
+            {
+                throw new SubtaskConfigurationException(
+                    $"Die {phaseName} hat eine Fortsetzung angefordert, ohne Fortschritt im Journal "
+                    + $"'{tracking.DecompositionJournalFile}' zu erzeugen. Der Workflow startet sie beim Fortsetzen von vorn.");
+            }
+
+            if (session == MaxChainedSessionsPerRun)
+            {
+                throw new SubtaskConfigurationException(
+                    $"Die {phaseName} ist nach {MaxChainedSessionsPerRun} Sessions ({MaxChainedSessionsPerRun * 30} "
+                    + "Subagent-Aufrufen) nicht abgeschlossen. Der Plan ist fuer einen Lauf zu gross; teile den Task auf. "
+                    + $"Ein Fortsetzen startet von vorn. Arbeitsstand: '{tracking.DecompositionDirectory}'.");
+            }
+        }
+    }
+
+    /// <summary>The decomposition journal's size in bytes; 0 when it does not exist or cannot be read.</summary>
+    /// <param name="tracking">The task's tracking paths.</param>
+    private static long JournalLength(SubtaskPaths tracking)
+    {
+        try
+        {
+            var journal = new FileInfo(tracking.DecompositionJournalFile);
+            return journal.Exists ? journal.Length : 0;
+        }
+        catch (IOException)
+        {
+            // Deleted between the existence check and the length read.
+            return 0;
+        }
+    }
+
+    /// <summary>
+    /// Publishes the index candidate as <c>result.json</c> when <see cref="DecompositionGate"/> accepts it
+    /// (spec 5.6, D19). A rejected candidate is moved to <c>decomposition\result.rejected.json</c> next to a
+    /// <c>coverage-check.md</c> listing the problems.
+    /// </summary>
+    /// <param name="tracking">The task's tracking paths.</param>
+    /// <param name="planAbsolute">Absolute path of the plan file the gate checks the coverage against.</param>
+    /// <exception cref="SubtaskConfigurationException">The gate rejected the candidate, or a file could not be moved.</exception>
+    /// <remarks>
+    /// Any <c>result.json</c> present here was written by the agent - the stale one was deleted before the first
+    /// session - so it is treated as the candidate. No candidate at all returns quietly: the caller then raises
+    /// its index error. In every branch but the accepted one, <c>result.json</c> does not exist afterwards.
+    /// </remarks>
+    private static void PublishDecompositionCandidate(SubtaskPaths tracking, string planAbsolute)
+    {
+        var result = tracking.ResultAbsolute;
+        var candidate = tracking.DecompositionCandidateFile;
+        if (File.Exists(result))
+        {
+            TakeAgentIndexAsCandidate(result, candidate);
+        }
+
+        if (!File.Exists(candidate))
+        {
+            return;
+        }
+
+        var problems = DecompositionGate.Check(tracking, planAbsolute);
+        if (problems.Count == 0)
+        {
+            MovePublicationFile(candidate, result);
+            return;
+        }
+
+        var report = Path.Combine(tracking.DecompositionDirectory, "coverage-check.md");
+        try
+        {
+            WriteAtomically(
+                report,
+                "# Pruefung des Index-Kandidaten" + Environment.NewLine + Environment.NewLine
+                + string.Join(Environment.NewLine, problems) + Environment.NewLine);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            throw new SubtaskConfigurationException(
+                $"Die Zerlegung ist unvollstaendig: {problems.Count} Pruefungen sind fehlgeschlagen (erste: "
+                + $"{problems[0]}). Der Bericht '{report}' konnte nicht geschrieben werden.",
+                exception);
+        }
+
+        MovePublicationFile(candidate, Path.Combine(tracking.DecompositionDirectory, "result.rejected.json"));
+        throw new SubtaskConfigurationException(
+            $"Die Zerlegung ist unvollstaendig: {problems.Count} Pruefungen sind fehlgeschlagen (erste: "
+            + $"{problems[0]}). Details: '{report}'.");
+    }
+
+    /// <summary>Moves an agent-written <c>result.json</c> onto the candidate, or deletes it when that fails.</summary>
+    /// <param name="result">The task-level <c>result.json</c>.</param>
+    /// <param name="candidate">The index candidate file.</param>
+    /// <exception cref="SubtaskConfigurationException">The move failed; the message says whether the file is gone.</exception>
+    private static void TakeAgentIndexAsCandidate(string result, string candidate)
+    {
+        try
+        {
+            File.Move(result, candidate, overwrite: true);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            var outcome = DeleteStaleFlag(result)
+                ? "Sie wurde geloescht."
+                : $"Auch das Loeschen ist fehlgeschlagen; bitte '{result}' von Hand entfernen.";
+            throw new SubtaskConfigurationException(
+                $"Die Datei '{result}' konnte nicht nach '{candidate}' verschoben werden (schreibgeschuetzt oder "
+                + $"geoeffnet). {outcome} Bitte freigeben und den Workflow fortsetzen.",
+                exception);
+        }
+    }
+
+    /// <summary>Moves one file of the publication, replacing the destination.</summary>
+    /// <param name="source">The file to move.</param>
+    /// <param name="destination">Where it goes.</param>
+    /// <exception cref="SubtaskConfigurationException">The move failed.</exception>
+    private static void MovePublicationFile(string source, string destination)
+    {
+        try
+        {
+            File.Move(source, destination, overwrite: true);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            throw new SubtaskConfigurationException(
+                $"Die Datei '{source}' konnte nicht nach '{destination}' verschoben werden (schreibgeschuetzt oder "
+                + "geoeffnet). Bitte freigeben und den Workflow fortsetzen.",
+                exception);
+        }
     }
 
     /// <summary>

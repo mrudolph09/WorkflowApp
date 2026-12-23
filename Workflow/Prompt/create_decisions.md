@@ -1,52 +1,40 @@
-Lies alle Subtask-Beschreibungen dieses Tasks vollständig: jede Datei `subtask.md` in den Ordnern unter
-`{subtask_path}`, in der Reihenfolge von `{task_path}/result.json`. Lies außerdem `{spec_path}` und `{plan_path}`, soweit
-eine Subtask darauf verweist, und `{task_path}/decisions.md`, falls die Datei schon existiert.
+Diese Session vervollständigt `{task_path}/decisions.md` für alle Subtasks in `{task_path}/result.json`. Die
+Subtask-Beschreibungen sind zusammen zu groß für ein Kontextfenster. Deshalb arbeitest du über Subagenten (Werkzeug
+`Agent`, Typ `general-purpose`, Parameter `effort` = `low`), immer nur einen gleichzeitig. Der niedrige Aufwand hält
+das verborgene Nachdenken jedes Subagenten klein, das sonst seinen Kontext füllt. Du liest selbst keine subtask.md, nicht
+`{task_path}/decisions.md` und nicht das Journal; jede Session und jeder Subagent muss unter 50 % seines
+Kontextfensters bleiben. Die Regeln der Subagenten stehen in `{decomposition_path}/create_decisions_area.md`; die
+Anwendung hat die Datei geschrieben. Du gibst keinem Subagenten Regeln mit.
 
-Die Subtasks laufen danach **ohne Menschen**, und niemand prüft oder gibt diese Datei frei. Deine Aufgabe: Finde
-jede Stelle, an der eine Subtask sonst einen Menschen bräuchte, und **triff die Entscheidung jetzt**, damit alle
-Sessions dieselbe Entscheidung anwenden.
+## Vorgehen
 
-## Was du suchst
+1. Existiert `{decomposition_path}/checkpoint-decisions.md`, lies nur diese Datei und setze dort fort.
+2. Prüfer-Batches, nacheinander, ab Indexposition 1: Auftrag „Rolle: Pruefer. Lies zuerst
+   {decomposition_path}/create_decisions_area.md vollständig und arbeite danach. Auftrag: Beginne bei Indexposition
+   <k>.“ Jeder Batch liest höchstens 20 KB `subtask.md`. Antwortet er `weiter ab <m>`, folgt der nächste mit `<m>`;
+   bei `fertig` sind alle Subtasks gelesen.
+3. Abschluss-Seiten: „Rolle: Abschluss. Lies zuerst {decomposition_path}/create_decisions_area.md vollständig und
+   arbeite danach. Auftrag: Anfang.“ Antwortet er `weiter ab <D-NNN>`, folgt die nächste Seite mit
+   `ab Eintrag <D-NNN>`.
+4. Scheitert ein Subagent (Fehler, keine Antwortzeile oder `fail`), wiederholst du ihn einmal; scheitert er erneut,
+   trägst du einen Abschnitt `## Vorab-Session abgebrochen` in `{task_path}/findings.md` ein und beendest die
+   Session ohne `decisions.done` und ohne `decisions.continue`.
 
-- Gates und Freigaben (zum Beispiel „Der User entscheidet“, „Gate“, „Freigabe“, „Abnahme“, `entscheidung.md`).
-- Rückfragen („User fragen“, „STOPP“, `AskUserQuestion`, „zur Bestätigung“).
-- Menschenaufgaben (Marker, die ein Mensch anlegt, Schritte „für den Menschen“, Bedienung in einer IDE).
-- Schritte, die eine Desktop-Anwendung oder einen UI-Test starten. Sie werden Desktop-Jobs der Anwendung.
-- Offene Punkte in `{task_path}/findings.md`, die auf eine Entscheidung warten.
+## Übergabe an eine neue Session
 
-## Was du schreibst
+Zähle die Subagent-Aufrufe dieser Session, Wiederholungen eingeschlossen.
+Diese Session macht höchstens 30 Subagent-Aufrufe. Ist der 30. Aufruf beendet und ist die Arbeit nicht fertig,
+schreibst du `{decomposition_path}/checkpoint-decisions.md` atomar neu (höchstens 2 KB: nächste Indexposition oder
+`prüfer fertig`, nächste Abschluss-Seite,
+den nächsten offenen Schritt, zum Beispiel eine ausstehende Wiederholung), danach `{task_path}/decisions.continue`
+(Inhalt beliebig) und beendest die Session ohne weitere Aktion. Die Anwendung startet dann eine neue Session.
 
-Schreibe `{task_path}/decisions.md` atomar (in `decisions.md.tmp` schreiben, schließen, umbenennen). Die Datei
-beginnt mit YAML-Frontmatter (`id`, `description`, `summary`, `paths`) und enthält je Entscheidung einen Block:
+## Abschluss
 
-    ## D-001
-
-    - subtask: <ein oder mehrere Subtask-Titel>
-    - question: <der Punkt, an dem sonst ein Mensch entscheiden würde>
-    - decision: <die getroffene Entscheidung>
-    - rationale: <Begründung mit Quelle: Spezifikation, Plan, Findings, Regel der globalen CLAUDE.md, Repository>
-    - policy: apply | desktop-job | fail
-
-- `policy: apply` — die Session wendet `decision` an.
-- `policy: desktop-job` — die Session fordert einen Desktop-Job an.
-- `policy: fail` — nur, wenn jede mögliche Option eine harte Grenze verletzt (Produktions-Deployment ohne Auftrag,
-  Regeln der globalen CLAUDE.md, Geheimnisse in Dateien oder Ausgaben, Destruktives außerhalb des Task-Umfangs).
-
-Existiert die Datei schon (zum Beispiel aus der Zerlegung), behalte ihre IDs und Entscheidungen, soweit sie zu den
-aktuellen Subtasks passen. Entferne Einträge, deren Subtask es nicht mehr gibt. Ergänze fehlende Punkte mit neuen
-IDs. Prüfe ein vorhandenes `policy: fail` gegen die harten Grenzen und entscheide es neu, wenn keine Grenze zutrifft. Erfinde keine Architekturentscheidungen, die Spezifikation und Plan
-nicht tragen; wähle dann die umkehrbare, lokale Option mit dem kleinsten Umfang.
-
-Enthält die Datei Einträge im alten Format (Felder `default` und `answer`, kein Feld `decision`), schreibe sie in
-das obige Format um: ein ausgefülltes `answer` wird `decision`, sonst `default`; `policy: use-default` wird `apply`.
-Alte Einträge mit `policy: fail` und den alten Sammeleintrag für nicht gelistete Fragen übernimmst du nicht:
-entscheide die Frage neu; nur wenn jede Option eine harte Grenze verletzt, bleibt `policy: fail` mit der Grenze in
-`rationale`. Ersetze den alten Sammeleintrag durch den neuen.
-
-Der letzte Eintrag gilt für nicht gelistete Fragen: `policy: apply`, `decision`: „Entscheidungsregel aus
-run_subtask anwenden und als Eintrag A-NNN im Abschnitt `## Autonome Entscheidungen` dieser Datei protokollieren“.
-Existiert der Abschnitt `## Autonome Entscheidungen` schon, behalte seine `A-NNN`-Einträge; entferne nur Einträge,
-deren Subtask es nicht mehr gibt. Fehlt der Abschnitt, lege ihn leer am Dateiende an.
-
-Schreibe zuletzt `{task_path}/decisions.done` mit dem aktuellen UTC-Zeitpunkt (ISO 8601). Erst diese Datei beendet
-deine Session. Ändere keine andere Datei.
+Du schreibst `{task_path}/decisions.done` nur, wenn ein Prüfer-Batch und die letzte Abschluss-Seite `fertig`
+gemeldet haben: mit dem aktuellen UTC-Zeitpunkt (ISO 8601), als letzte Datei und atomar (in
+`{task_path}/decisions.done.tmp` schreiben, dann in `decisions.done` umbenennen). Erst diese Datei beendet die
+Vorab-Session. Erhältst du die Nachricht „Es gibt keinen Menschen. Beende die Subtask jetzt …“, beende den
+laufenden Schritt, schreibe Checkpoint und `decisions.continue` wie oben und beende die Session.
+Hast du die Vorab-Session abgebrochen (`## Vorab-Session abgebrochen` geschrieben), gilt diese Nachricht nicht:
+schreibe weder Checkpoint noch `{task_path}/decisions.continue`.

@@ -37,6 +37,7 @@ public sealed class PromptVariablesTests
     private static readonly string[] CreationTokenNames =
     [
         "AppDirectory",
+        "decomposition_path",
         "done_path",
         "plan_path",
         "review_path",
@@ -54,6 +55,7 @@ public sealed class PromptVariablesTests
     private static readonly string[] RunTokenNames =
     [
         "AppDirectory",
+        "decomposition_path",
         "done_path",
         "plan_path",
         "review_path",
@@ -126,7 +128,7 @@ public sealed class PromptVariablesTests
     // --- Layer 2: decomposition extends the base set. ----------------------------------------
 
     [Fact]
-    public void SubtaskCreationNames_ExtendTheBaseSetWithTheFourTrackingTokens()
+    public void SubtaskCreationNames_ExtendTheBaseSetWithTheFiveTrackingTokens()
     {
         Assert.Equal(Sorted(CreationTokenNames), Sorted(PromptVariables.SubtaskCreationNames));
         Assert.All(PromptVariables.KnownNames, name => Assert.Contains(name, PromptVariables.SubtaskCreationNames));
@@ -187,6 +189,19 @@ public sealed class PromptVariablesTests
         Assert.Equal(TaskName, variables["taskbezeichnung"]);
         Assert.Contains("taskbezeichnung", PromptVariables.SubtaskCreationNames);
         Assert.Contains("tasktitel", PromptVariables.SubtaskCreationNames);
+    }
+
+    [Fact]
+    public void ForSubtaskCreation_SuppliesTheAbsoluteDecompositionDirectory()
+    {
+        // Arrange
+        var tracking = new SubtaskPaths(@"D:\tracking\workflows\repo", "alpha-task");
+
+        // Act
+        var variables = PromptVariables.ForSubtaskCreation(new TaskPaths(@"C:\src\app", "alpha-task"), "x", tracking);
+
+        // Assert
+        Assert.Equal(@"D:\tracking\workflows\repo\alpha-task\decomposition", variables["decomposition_path"]);
     }
 
     [Fact]

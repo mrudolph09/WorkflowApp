@@ -42,6 +42,14 @@ public sealed class SubtaskPaths
         DecisionsFile = Path.Combine(TaskDirectory, "decisions.md");
         DecisionsDoneFile = Path.Combine(TaskDirectory, "decisions.done");
         DecisionsPendingFile = Path.Combine(TaskDirectory, "decisions.pending");
+        DecompositionDirectory = Path.Combine(TaskDirectory, "decomposition");
+        DecompositionRulesFile = Path.Combine(DecompositionDirectory, "create_subtasks_area.md");
+        DecompositionJournalFile = Path.Combine(DecompositionDirectory, "journal.md");
+        DecisionsCheckpointFile = Path.Combine(DecompositionDirectory, "checkpoint-decisions.md");
+        DecisionsRulesFile = Path.Combine(DecompositionDirectory, "create_decisions_area.md");
+        DecompositionContinueFile = Path.Combine(TaskDirectory, "decomposition.continue");
+        DecisionsContinueFile = Path.Combine(TaskDirectory, "decisions.continue");
+        DecompositionCandidateFile = Path.Combine(TaskDirectory, "result.candidate.json");
         SubtasksDirectory = Path.Combine(TaskDirectory, "subtasks");
         TemplateDirectory = Path.Combine(WorkflowDirectory, TemplateFolderName);
         SubtaskPathToken = SubtasksDirectory;
@@ -72,6 +80,46 @@ public sealed class SubtaskPaths
     /// mentioned in a prompt; its existence makes the next run repeat an interrupted pre-flight.
     /// </summary>
     public string DecisionsPendingFile { get; }
+
+    /// <summary>
+    /// Absolute path of the working folder of the decomposition and the decision pre-flight; also the value of
+    /// the {decomposition_path} token.
+    /// </summary>
+    public string DecompositionDirectory { get; }
+
+    /// <summary>Absolute path of the rules file the decomposition subagents read.</summary>
+    public string DecompositionRulesFile { get; }
+
+    /// <summary>Absolute path of the journal of the decomposition.</summary>
+    public string DecompositionJournalFile { get; }
+
+    /// <summary>
+    /// Absolute path of the decision pre-flight's checkpoint; the application deletes it before the first
+    /// pre-flight session.
+    /// </summary>
+    public string DecisionsCheckpointFile { get; }
+
+    /// <summary>Absolute path of the rules file the pre-flight subagents read.</summary>
+    public string DecisionsRulesFile { get; }
+
+    /// <summary>
+    /// Absolute path of the marker that asks for another decomposition session. It sits beside
+    /// <c>result.json</c>, not in <see cref="DecompositionDirectory"/>, because the watcher does not observe
+    /// subfolders.
+    /// </summary>
+    public string DecompositionContinueFile { get; }
+
+    /// <summary>
+    /// Absolute path of the marker that asks for another pre-flight session. It sits beside
+    /// <c>result.json</c>, not in <see cref="DecompositionDirectory"/>, because the watcher does not observe
+    /// subfolders.
+    /// </summary>
+    public string DecisionsContinueFile { get; }
+
+    /// <summary>
+    /// Absolute path of the index candidate. It sits beside <c>result.json</c>, the file it is meant to become.
+    /// </summary>
+    public string DecompositionCandidateFile { get; }
 
     /// <summary>Absolute path of the folder holding one directory per subtask.</summary>
     public string SubtasksDirectory { get; }

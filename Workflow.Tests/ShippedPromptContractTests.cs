@@ -24,6 +24,7 @@ namespace Workflow.Tests;
 public sealed class ShippedPromptContractTests
 {
     private const string CreateSubtasks = "create_subtasks.md";
+    private const string CreateSubtasksArea = "create_subtasks_area.md";
     private const string RunSubtask = "run_subtask.md";
     private const string Simplifier = "simplifier_prompt.md";
 
@@ -76,6 +77,14 @@ public sealed class ShippedPromptContractTests
                 TaskDescription,
                 new SubtaskPaths(TrackingRoot, TaskName)));
 
+    private static string RenderCreateSubtasksArea() =>
+        new PromptTemplateService(ShippedPromptDirectory).Render(
+            CreateSubtasksArea,
+            PromptVariables.ForSubtaskCreation(
+                new TaskPaths(WorkingDirectory, TaskName),
+                TaskDescription,
+                new SubtaskPaths(TrackingRoot, TaskName)));
+
     private static string RenderRunSubtask() =>
         new PromptTemplateService(ShippedPromptDirectory).Render(
             RunSubtask,
@@ -109,13 +118,13 @@ public sealed class ShippedPromptContractTests
     }
 
     [Fact]
-    public void CreateSubtasksPrompt_LeavesTheSubtaskTitleToTheAgent()
+    public void SubtaskAreaRules_LeavesTheSubtaskTitleToTheAgent()
     {
         // The title is a name the session invents once per subtask. As a brace token the application
         // would substitute one value for all of them and destroy the instruction; the angle-bracket
         // form is invisible to the token regex.
-        Assert.DoesNotContain("subtask_title", TokensIn(CreateSubtasks), StringComparer.Ordinal);
-        Assert.Contains("<subtask_title>", Read(CreateSubtasks), StringComparison.Ordinal);
+        Assert.DoesNotContain("subtask_title", TokensIn(CreateSubtasksArea), StringComparer.Ordinal);
+        Assert.Contains("<subtask_title>", Read(CreateSubtasksArea), StringComparison.Ordinal);
     }
 
     [Fact]
@@ -149,9 +158,9 @@ public sealed class ShippedPromptContractTests
     }
 
     [Fact]
-    public void CreateSubtasksPrompt_RequiresANonEmptyOrderedIndex()
+    public void SubtaskAreaRules_RequiresANonEmptyOrderedIndex()
     {
-        var text = Read(CreateSubtasks);
+        var text = Read(CreateSubtasksArea);
 
         // A zero-byte file never satisfies the application's non-empty-file rule.
         Assert.Contains("darf nicht leer sein", text, StringComparison.OrdinalIgnoreCase);
@@ -160,28 +169,28 @@ public sealed class ShippedPromptContractTests
     }
 
     [Fact]
-    public void CreateSubtasksPrompt_ShowsPendingAsTheInitialStatus()
+    public void SubtaskAreaRules_ShowsPendingAsTheInitialStatus()
     {
-        var text = Read(CreateSubtasks);
+        var text = Read(CreateSubtasksArea);
 
         Assert.Contains("\"status\": \"pending\"", text, StringComparison.Ordinal);
         Assert.DoesNotContain("\"status\": \"complete\"", text, StringComparison.Ordinal);
     }
 
     [Fact]
-    public void CreateSubtasksPrompt_RequiresAtomicPublicationOfBothFiles()
+    public void SubtaskAreaRules_RequiresAtomicPublicationOfBothFiles()
     {
-        var text = Read(CreateSubtasks);
+        var text = Read(CreateSubtasksArea);
 
         Assert.Contains("status.json.tmp", text, StringComparison.Ordinal);
-        Assert.Contains("result.json.tmp", text, StringComparison.Ordinal);
+        Assert.Contains("result.candidate.json.tmp", text, StringComparison.Ordinal);
         Assert.Contains("umbenennen", text, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
-    public void CreateSubtasksPrompt_ExplainsWhatMakesASubtaskTitleUnsafe()
+    public void SubtaskAreaRules_ExplainsWhatMakesASubtaskTitleUnsafe()
     {
-        var text = Read(CreateSubtasks);
+        var text = Read(CreateSubtasksArea);
 
         // The rules the application enforces in SubtaskPaths.IsValidTitle, stated where the titles
         // are invented rather than discovered when the index is rejected.
@@ -240,7 +249,7 @@ public sealed class ShippedPromptContractTests
     [Fact]
     public void RunSubtaskPrompt_LetsTheApplicationSubstituteTheSubtaskTitle()
     {
-        // The inverse of CreateSubtasksPrompt_LeavesTheSubtaskTitleToTheAgent: at execution time the
+        // The inverse of SubtaskAreaRules_LeavesTheSubtaskTitleToTheAgent: at execution time the
         // application is running one known subtask and holds its title, so re-deriving it in angle
         // form would hand the session a name it cannot resolve (requirements 6.4 and 6.6).
         Assert.Contains("subtask_title", TokensIn(RunSubtask), StringComparer.Ordinal);
@@ -447,6 +456,7 @@ public sealed class ShippedPromptContractTests
     // --- Unattended runs (B6-B8) ---------------------------------------------------------------
 
     private const string CreateDecisions = "create_decisions.md";
+    private const string CreateDecisionsArea = "create_decisions_area.md";
     private const string NoHuman = "no_human.md";
 
     [Fact]
@@ -463,9 +473,48 @@ public sealed class ShippedPromptContractTests
         Assert.Empty(Regex.Matches(rendered, TokenPattern, RegexOptions.CultureInvariant));
     }
 
-    /// <summary>The decisions prompt writes the log and ends the pre-flight session with the done marker.</summary>
     [Fact]
-    public void CreateDecisionsPrompt_WritesTheLogAndTheDoneMarkerLast()
+    public void DecisionRules_RendersWithTheDecompositionSet()
+    {
+        // Arrange
+        var service = new PromptTemplateService(ShippedPromptDirectory);
+        var variables = PromptVariables.ForSubtaskCreation(
+            new TaskPaths(WorkingDirectory, TaskName),
+            TaskDescription,
+            new SubtaskPaths(TrackingRoot, TaskName));
+
+        // Act
+        var rendered = service.Render(CreateDecisionsArea, variables);
+
+        // Assert
+        Assert.Contains(@"D:\tracking\workflows\repo\alpha-task/decisions.md", rendered, StringComparison.Ordinal);
+        Assert.Empty(Regex.Matches(rendered, TokenPattern, RegexOptions.CultureInvariant));
+    }
+
+    /// <summary>The pre-flight's subagent rules carry the log format.</summary>
+    [Fact]
+    public void DecisionRules_DescribesTheLogFormat()
+    {
+        // Arrange
+        const string log = "{task_path}/decisions.md";
+
+        // Act
+        var text = Read(CreateDecisionsArea);
+        var flattened = ReadFlattened(CreateDecisionsArea);
+
+        // Assert
+        Assert.Contains(log, text, StringComparison.Ordinal);
+        Assert.Contains("- decision:", text, StringComparison.Ordinal);
+        Assert.Contains("- rationale:", text, StringComparison.Ordinal);
+        Assert.Contains("A-NNN", text, StringComparison.Ordinal);
+        Assert.Contains("alten Format", flattened, StringComparison.Ordinal);
+        Assert.Contains("Sammeleintrag", flattened, StringComparison.Ordinal);
+        Assert.Contains("behalte seine `A-NNN`-Einträge", flattened, StringComparison.Ordinal);
+    }
+
+    /// <summary>The coordinator ends the pre-flight session with the done marker.</summary>
+    [Fact]
+    public void CreateDecisionsPrompt_WritesTheDoneMarkerLast()
     {
         // Arrange
         const string log = "{task_path}/decisions.md";
@@ -473,20 +522,156 @@ public sealed class ShippedPromptContractTests
 
         // Act
         var text = Read(CreateDecisions);
-        var flattened = ReadFlattened(CreateDecisions);
 
         // Assert
-        Assert.Contains(log, text, StringComparison.Ordinal);
         Assert.Contains(marker, text, StringComparison.Ordinal);
-        Assert.Contains("- decision:", text, StringComparison.Ordinal);
-        Assert.Contains("- rationale:", text, StringComparison.Ordinal);
-        Assert.Contains("A-NNN", text, StringComparison.Ordinal);
-        Assert.Contains("alten Format", flattened, StringComparison.Ordinal);
-        Assert.Contains("Sammeleintrag", flattened, StringComparison.Ordinal);
         Assert.True(
             text.IndexOf(marker, StringComparison.Ordinal) > text.LastIndexOf(log, StringComparison.Ordinal),
             "The done marker must be named after the last mention of the decisions log.");
-        Assert.Contains("behalte seine `A-NNN`-Einträge", flattened, StringComparison.Ordinal);
+    }
+
+    /// <summary>A subagent told to write a marker would end the pre-flight early.</summary>
+    [Fact]
+    public void DecisionRules_NeverWritesTheMarkers()
+    {
+        // Arrange
+        const string rule = "Du schreibst nie {task_path}/decisions.done und nie {task_path}/decisions.continue";
+
+        // Act
+        var flattened = ReadFlattened(CreateDecisionsArea);
+
+        // Assert
+        Assert.Contains(rule, flattened, StringComparison.Ordinal);
+        Assert.DoesNotContain("Schreibe zuletzt", flattened, StringComparison.Ordinal);
+    }
+
+    /// <summary>Workers read only parts of the log, so an atomic rewrite must carry the rest over.</summary>
+    [Fact]
+    public void DecisionRules_KeepsUnreadEntriesWhenWritingAtomically()
+    {
+        // Arrange
+        const string rule = "Einträge, die du nicht gelesen hast, bleiben unverändert erhalten";
+
+        // Act
+        var flattened = ReadFlattened(CreateDecisionsArea);
+
+        // Assert
+        Assert.Contains(rule, flattened, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void DecisionRules_UsesOnlyTokensOfTheDecompositionSet()
+    {
+        // Arrange
+        var tokens = TokensIn(CreateDecisionsArea);
+
+        // Act
+        var unsupported = tokens.Where(t => !PromptVariables.SubtaskCreationNames.Contains(t)).ToList();
+
+        // Assert
+        Assert.Empty(unsupported);
+    }
+
+    [Fact]
+    public void CreateDecisionsPrompt_UsesOnlyTokensOfTheDecompositionSet()
+    {
+        // Arrange
+        var tokens = TokensIn(CreateDecisions);
+
+        // Act
+        var unsupported = tokens.Where(t => !PromptVariables.SubtaskCreationNames.Contains(t)).ToList();
+
+        // Assert
+        Assert.Empty(unsupported);
+    }
+
+    [Fact]
+    public void CreateDecisionsPrompt_DelegatesScanningToBatchSubagents()
+    {
+        // Arrange
+        const string rules = "{decomposition_path}/create_decisions_area.md";
+
+        // Act
+        var flattened = ReadFlattened(CreateDecisions);
+
+        // Assert
+        Assert.Contains(rules, flattened, StringComparison.Ordinal);
+        Assert.Contains("höchstens 20 KB", flattened, StringComparison.Ordinal);
+        Assert.Contains("Abschluss", flattened, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void CreateDecisionsPrompt_KeepsTheCoordinatorAwayFromTheSubtasks()
+    {
+        // Arrange
+        const string rule = "Du liest selbst keine subtask.md";
+
+        // Act
+        var text = Read(CreateDecisions);
+
+        // Assert
+        Assert.Contains(rule, text, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void CreateDecisionsPrompt_StartsEverySubagentWithLowEffort()
+    {
+        // Arrange
+        const string dispatch = "Typ `general-purpose`, Parameter `effort` = `low`";
+
+        // Act
+        var flattened = ReadFlattened(CreateDecisions);
+
+        // Assert
+        Assert.Contains(dispatch, flattened, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void CreateDecisionsPrompt_HandsOverAfterThirtyCalls()
+    {
+        // Arrange
+        const string limit = "höchstens 30 Subagent-Aufrufe";
+
+        // Act
+        var flattened = ReadFlattened(CreateDecisions);
+
+        // Assert
+        Assert.Contains(limit, flattened, StringComparison.Ordinal);
+        Assert.Contains("{decomposition_path}/checkpoint-decisions.md", flattened, StringComparison.Ordinal);
+        Assert.Contains("{task_path}/decisions.continue", flattened, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void CreateDecisionsPrompt_IgnoresTheStallMessageAfterAnAbort()
+    {
+        // Arrange / Act
+        var text = ReadFlattened(CreateDecisions);
+
+        // Assert
+        Assert.Contains("Hast du die Vorab-Session abgebrochen (`## Vorab-Session abgebrochen` geschrieben), gilt diese Nachricht nicht: schreibe weder Checkpoint noch `{task_path}/decisions.continue`.", text, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void CreateDecisionsPrompt_CheckpointsTheNextOpenStep()
+    {
+        // Arrange / Act
+        var text = ReadFlattened(CreateDecisions);
+
+        // Assert
+        Assert.Contains("den nächsten offenen Schritt, zum Beispiel eine ausstehende Wiederholung", text, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void CreateDecisionsPrompt_WritesTheMarkerOnlyAfterBothFinished()
+    {
+        // Arrange
+        const string rule = "nur, wenn ein Prüfer-Batch und die letzte Abschluss-Seite `fertig` gemeldet haben";
+
+        // Act
+        var flattened = ReadFlattened(CreateDecisions);
+
+        // Assert
+        Assert.Contains(rule, flattened, StringComparison.Ordinal);
     }
 
     /// <summary>The no-human appendix points at the decisions log and states the hard-boundary rule.</summary>
@@ -607,9 +792,9 @@ public sealed class ShippedPromptContractTests
     }
 
     [Fact]
-    public void CreateSubtasksPrompt_PlacesTheUnattendedSectionBeforeTheSubtaskFormat()
+    public void SubtaskAreaRules_PlacesTheUnattendedSectionBeforeTheSubtaskFormat()
     {
-        var text = Read(CreateSubtasks);
+        var text = Read(CreateSubtasksArea);
 
         var requirements = text.IndexOf("## Anforderungen an eine Subtask", StringComparison.Ordinal);
         var unattended = text.IndexOf("## Unbeaufsichtigter Lauf", StringComparison.Ordinal);
@@ -622,14 +807,253 @@ public sealed class ShippedPromptContractTests
     }
 
     [Fact]
-    public void CreateSubtasksPrompt_DescribesTheVersionTwoIndexWithDependencies()
+    public void SubtaskAreaRules_DescribesTheVersionTwoIndexWithDependencies()
     {
-        var text = Read(CreateSubtasks);
+        var text = Read(CreateSubtasksArea);
 
         Assert.Contains("\"version\": 2", text, StringComparison.Ordinal);
         Assert.DoesNotContain("\"version\": 1", text, StringComparison.Ordinal);
         Assert.Contains("\"dependsOn\": [\"ST-001-erster-titel\"]", text, StringComparison.Ordinal);
         Assert.Contains("dependsOn: []", text, StringComparison.Ordinal);
+    }
+
+    // --- create_subtasks.md: the coordinator, which only starts subagents. -------------------------
+
+    [Fact]
+    public void CreateSubtasksPrompt_KeepsTheCoordinatorAwayFromTheSources()
+    {
+        // Arrange / Act
+        var text = ReadFlattened(CreateSubtasks);
+
+        // Assert
+        Assert.Contains("Du liest weder die Spezifikation noch den Plan noch eine subtask.md", text, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void CreateSubtasksPrompt_PointsEverySubagentAtTheRenderedRules()
+    {
+        // Arrange / Act
+        var text = ReadFlattened(CreateSubtasks);
+
+        // Assert
+        Assert.Contains("{decomposition_path}/create_subtasks_area.md", text, StringComparison.Ordinal);
+        Assert.Contains("{decomposition_path}/journal.md", text, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void CreateSubtasksPrompt_StartsEverySubagentWithLowEffort()
+    {
+        // Arrange
+        const string dispatch = "Typ `general-purpose`, Parameter `effort` = `low`";
+
+        // Act
+        var flattened = ReadFlattened(CreateSubtasks);
+
+        // Assert
+        Assert.Contains(dispatch, flattened, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void CreateSubtasksPrompt_HandsOverAfterThirtyCalls()
+    {
+        // Arrange / Act
+        var text = ReadFlattened(CreateSubtasks);
+
+        // Assert
+        Assert.Contains("höchstens 30 Subagent-Aufrufe", text, StringComparison.Ordinal);
+        Assert.Contains("{task_path}/decomposition.continue", text, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void CreateSubtasksPrompt_NeverPublishesAPartialIndex()
+    {
+        // Arrange / Act
+        var text = ReadFlattened(CreateSubtasks);
+
+        // Assert
+        Assert.Contains("Schreibe nie {task_path}/result.json", text, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void CreateSubtasksPrompt_IgnoresTheStallMessageAfterAnAbort()
+    {
+        // Arrange / Act
+        var text = ReadFlattened(CreateSubtasks);
+
+        // Assert
+        Assert.Contains("Hast du die Zerlegung abgebrochen (`## Zerlegung abgebrochen` geschrieben), gilt diese Nachricht nicht: schreibe weder Checkpoint noch `{task_path}/decomposition.continue`.", text, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void CreateSubtasksPrompt_CheckpointsTheNextOpenStep()
+    {
+        // Arrange / Act
+        var text = ReadFlattened(CreateSubtasks);
+
+        // Assert
+        Assert.Contains("den nächsten offenen Schritt (zum Beispiel `Pruefer 1.2#3` oder eine ausstehende Wiederholung)", text, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void CreateSubtasksPrompt_StartsSubagentsOneAtATime()
+    {
+        // Arrange / Act
+        var text = ReadFlattened(CreateSubtasks);
+
+        // Assert
+        Assert.Contains("immer nur einen gleichzeitig", text, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void CreateSubtasksPrompt_ResumesFromTheCheckpointNotTheJournal()
+    {
+        // Arrange / Act
+        var text = ReadFlattened(CreateSubtasks);
+
+        // Assert
+        Assert.Contains("{decomposition_path}/checkpoint.md", text, StringComparison.Ordinal);
+        Assert.Contains("Das Journal liest du nie", text, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void CreateSubtasksPrompt_AbortsOnAFailedCorrection()
+    {
+        // Arrange / Act
+        var text = ReadFlattened(CreateSubtasks);
+
+        // Assert
+        Assert.Contains("Es gibt kein Weitermachen trotz Fehler", text, StringComparison.Ordinal);
+        Assert.DoesNotContain("in jedem Fall", text, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void CreateSubtasksPrompt_LeavesThePublicationToTheApplication()
+    {
+        // Arrange / Act
+        var text = ReadFlattened(CreateSubtasks);
+
+        // Assert
+        Assert.Contains("{task_path}/result.candidate.json", text, StringComparison.Ordinal);
+        Assert.Contains("Schreibe nie {task_path}/result.json", text, StringComparison.Ordinal);
+    }
+
+    // --- create_subtasks_area.md: the rules every decomposition subagent reads. -------------------
+
+    [Fact]
+    public void SubtaskAreaRules_RendersWithoutAnUnknownPlaceholder()
+    {
+        // Arrange / Act
+        var rendered = RenderCreateSubtasksArea();
+
+        // Assert
+        Assert.Contains(@"D:\tracking\workflows\repo\alpha-task\decomposition", rendered, StringComparison.Ordinal);
+        Assert.Contains(@"D:\tracking\workflows\repo\alpha-task\subtasks", rendered, StringComparison.Ordinal);
+        Assert.Empty(Regex.Matches(rendered, TokenPattern, RegexOptions.CultureInvariant));
+    }
+
+    [Fact]
+    public void SubtaskAreaRules_UsesOnlyTokensOfTheDecompositionSet()
+    {
+        // Arrange
+        var tokens = TokensIn(CreateSubtasksArea);
+
+        // Act
+        var unsupported = tokens.Where(t => !PromptVariables.SubtaskCreationNames.Contains(t)).ToList();
+
+        // Assert
+        Assert.Empty(unsupported);
+    }
+
+    [Fact]
+    public void SubtaskAreaRules_DoesNotDeriveThePathsTheApplicationSupplies()
+    {
+        // Arrange / Act
+        var text = ReadWithForwardSlashes(CreateSubtasksArea);
+
+        // Assert
+        Assert.DoesNotContain("{workflow_path}/{tasktitel}", text, StringComparison.Ordinal);
+        Assert.DoesNotContain("{workflow_path}/{task_path}", text, StringComparison.Ordinal);
+        Assert.DoesNotContain("{workflow_path}/{subtask_path}", text, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void SubtaskAreaRules_DefinesEveryRoleTheCoordinatorStarts()
+    {
+        // Arrange / Act
+        var text = Read(CreateSubtasksArea);
+
+        // Assert
+        Assert.Contains("## Rolle Gliederer", text, StringComparison.Ordinal);
+        Assert.Contains("## Rolle Autor", text, StringComparison.Ordinal);
+        Assert.Contains("## Rolle Pruefer", text, StringComparison.Ordinal);
+        Assert.Contains("## Rolle Gesamtpruefer", text, StringComparison.Ordinal);
+        Assert.Contains("## Rolle Korrektor", text, StringComparison.Ordinal);
+        Assert.Contains("## Rolle Indexer", text, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void SubtaskAreaRules_ReservesTheIndexForTheIndexerAndTheMarkerForTheCoordinator()
+    {
+        // Arrange / Act
+        var text = ReadFlattened(CreateSubtasksArea);
+
+        // Assert
+        Assert.Contains("Nur der Indexer schreibt {task_path}/result.candidate.json", text, StringComparison.Ordinal);
+        Assert.Contains("{task_path}/result.json schreibt nur die Anwendung", text, StringComparison.Ordinal);
+        Assert.Contains("{task_path}/decomposition.continue", text, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void SubtaskAreaRules_StatesTheLimits()
+    {
+        // Arrange / Act
+        var text = ReadFlattened(CreateSubtasksArea);
+
+        // Assert
+        Assert.Contains("64 KB", text, StringComparison.Ordinal);
+        Assert.Contains("8 KB", text, StringComparison.Ordinal);
+        Assert.Contains("16 KB", text, StringComparison.Ordinal);
+        Assert.Contains("24 KB", text, StringComparison.Ordinal);
+        Assert.Contains("4 KB `subtask.md` erreicht", text, StringComparison.Ordinal);
+        Assert.Contains("300 Zeichen", text, StringComparison.Ordinal);
+        Assert.Contains("an Zeilengrenzen", text, StringComparison.Ordinal);
+        Assert.DoesNotContain("32 KB", text, StringComparison.Ordinal);
+        Assert.DoesNotContain("120 KB", text, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void SubtaskAreaRules_StaysWithinItsOwnBudget()
+    {
+        // Arrange
+        var file = new FileInfo(Path.Combine(ShippedPromptDirectory, CreateSubtasksArea));
+
+        // Act
+        var length = file.Length;
+
+        // Assert - every subagent reads this file in full, so it counts against each one's budget.
+        Assert.InRange(length, 1, 24 * 1024);
+    }
+
+    [Fact]
+    public void SubtaskAreaRules_IndexerBuildsTheCandidateByScript()
+    {
+        // Arrange / Act
+        var text = ReadFlattened(CreateSubtasksArea);
+
+        // Assert
+        Assert.Contains("per PowerShell-Skript", text, StringComparison.Ordinal);
+        Assert.Contains("{decomposition_path}/plan-global.json", text, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void SubtaskAreaRules_EndsEveryRoleWithOneJournalLine()
+    {
+        // Arrange / Act
+        var text = ReadFlattened(CreateSubtasksArea);
+
+        // Assert
+        Assert.Contains("{decomposition_path}/journal.md", text, StringComparison.Ordinal);
+        Assert.Contains("genau eine Zeile", text, StringComparison.Ordinal);
     }
 
     // --- simplifier_prompt.md: the Vereinfachen phase between Spezifikation and Review. ---------

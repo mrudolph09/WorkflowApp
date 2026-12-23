@@ -50,12 +50,14 @@ public sealed class PromptTemplateCatalogTests : IDisposable
         ["resolve_review_prompt.md"] = "Phase drei {" + BaseToken + "}",
         ["implementation_prompt.md"] = "Phase vier {" + BaseToken + "}",
         ["create_subtasks.md"] = "Zerlegung {" + CreationToken + "} {task_path}",
+        ["create_subtasks_area.md"] = "Bereichsregeln {" + CreationToken + "} {decomposition_path}",
         ["counter_prompt.md"] = "Zaehler {" + CreationToken + "}",
         ["evidence_gate.md"] = "Nachweis {" + CreationToken + "}",
         ["run_subtask.md"] = "Ausfuehrung {" + RunToken + "} {subtask}",
         // The decision pre-flight shares the decomposition layer; the appended system
         // prompt is never rendered, so it admits no token at all.
         ["create_decisions.md"] = "Entscheidungen {" + CreationToken + "} {task_path} {subtask_path}",
+        ["create_decisions_area.md"] = "Entscheidungsregeln {" + CreationToken + "} {task_path}",
         ["no_human.md"] = "Niemand an der Tastatur.",
         // The five challenge prompts use the base set plus the four challenge report tokens.
         ["challenge_1_reconstruction.md"] = "Rekonstruktion {" + BaseToken + "} {" + ChallengeToken + "}",
@@ -115,14 +117,16 @@ public sealed class PromptTemplateCatalogTests : IDisposable
     [InlineData("review_prompt.md", CreationToken)]
     [InlineData("resolve_review_prompt.md", RunToken)]
     [InlineData("implementation_prompt.md", "workflow_path")]
-    // Run-set tokens in the three decomposition-layer prompts.
+    // Run-set tokens in the decomposition-layer prompts of the decomposition and the gates.
     [InlineData("create_subtasks.md", "subtask")]
+    [InlineData("create_subtasks_area.md", "subtask")]
     [InlineData("counter_prompt.md", RunToken)]
     [InlineData("evidence_gate.md", "subtask")]
     // The execution prompt is the widest layer, so only a name in no set at all is illegal there.
     [InlineData("run_subtask.md", "kein_bekannter_name")]
-    // The pre-flight prompt is decomposition-layer; the appended system prompt admits nothing.
+    // The pre-flight prompts are decomposition-layer; the appended system prompt admits nothing.
     [InlineData("create_decisions.md", RunToken)]
+    [InlineData("create_decisions_area.md", "subtask")]
     [InlineData("no_human.md", BaseToken)]
     // Execution-set tokens in the five challenge prompts, and a challenge token in a Review prompt.
     [InlineData("challenge_1_reconstruction.md", "subtask")]
@@ -187,10 +191,12 @@ public sealed class PromptTemplateCatalogTests : IDisposable
     /// <summary>The empty-file check must reach the four files that were never validated before.</summary>
     [Theory]
     [InlineData("create_subtasks.md")]
+    [InlineData("create_subtasks_area.md")]
     [InlineData("counter_prompt.md")]
     [InlineData("evidence_gate.md")]
     [InlineData("run_subtask.md")]
     [InlineData("create_decisions.md")]
+    [InlineData("create_decisions_area.md")]
     [InlineData("no_human.md")]
     public void ValidateAll_ReportsAnEmptyFileAmongTheNewlyCoveredTemplates(string fileName)
     {
@@ -204,7 +210,7 @@ public sealed class PromptTemplateCatalogTests : IDisposable
     }
 
     /// <summary>
-    /// Requirement 6.3 counts the shipped set (now sixteen files with the five challenge prompts); a
+    /// Requirement 6.3 counts the shipped set (now eighteen files with the five challenge prompts); a
     /// further file must reach the catalog too.
     /// </summary>
     [Fact]
@@ -255,10 +261,12 @@ public sealed class PromptTemplateCatalogTests : IDisposable
     [InlineData("resolve_review_prompt.md", "base")]
     [InlineData("implementation_prompt.md", "base")]
     [InlineData("create_subtasks.md", "creation")]
+    [InlineData("create_subtasks_area.md", "creation")]
     [InlineData("counter_prompt.md", "creation")]
     [InlineData("evidence_gate.md", "creation")]
     [InlineData("run_subtask.md", "run")]
     [InlineData("create_decisions.md", "creation")]
+    [InlineData("create_decisions_area.md", "creation")]
     [InlineData("no_human.md", "none")]
     [InlineData("challenge_1_reconstruction.md", "challenge")]
     [InlineData("challenge_2_attack.md", "challenge")]
